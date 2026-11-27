@@ -32,4 +32,5 @@ export default defineConfig({
   test: {
     environment: "jsdom",
   },
+  preview: { allowedHosts: ["newapp.appshowcase.xyz", ".up.railway.app"] },
 });
