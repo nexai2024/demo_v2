@@ -52,12 +52,19 @@ curl -s localhost:8080/api/health
 curl -s localhost:8080/api/ready     # includes the `browser` probe
 ```
 
-Deploy **two services from the same image**:
+The image's default command is `python serve.py`: it binds IPv4 *and* IPv6 on
+`$PORT` and hands both sockets to one uvicorn server. `--host 0.0.0.0` answers
+IPv4 only, so a platform that healthchecks the container's private IPv6 address
+fails with `connect: connection refused` while the app is perfectly healthy;
+`--host ::` is not a fix either, because it is IPv6-only where the kernel sets
+`ipv6.bindv6only=1` (macOS). No bind settings are needed.
 
-- **API** — the image's default command
-  (`uvicorn server:app --host 0.0.0.0 --port $PORT`), `EMBEDDED_WORKER=false`.
-- **Worker** — same image, command `python worker.py`, same environment. It runs
-  renders and exports without blocking API requests (see `docs/PRODUCTION.md` §4).
+**One service is enough**: the embedded worker loop runs by default, so that
+service processes its own queued recordings. A separate worker is optional — set
+`EMBEDDED_WORKER=false` on the API and run `python worker.py` from the same image
+in its own service when you want renders and exports off the request path (see
+`docs/PRODUCTION.md` §4). Leaving `EMBEDDED_WORKER=false` with no worker service
+is the one configuration where everything looks healthy but runs never move.
 
 Health checks: `GET /api/health` for liveness, `GET /api/ready` for Mongo,
 storage and the browser. Give the API at least 1 GB of memory; Chromium is the
@@ -74,6 +81,26 @@ that a capped browser session required.
 
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` can point at another Chromium build; leave it
 empty to use the one in the image.
+
+### Railway
+
+Railway builds with the `Dockerfile` automatically when it finds one, so the
+service just needs Root Directory `backend` and the variables from
+`backend/.env.example`.
+
+- Listen port: the image reads `PORT` (default 8080). Set `PORT` on the service
+  and make the generated domain / healthcheck target the same port, otherwise the
+  proxy has nothing to route to.
+- Healthcheck path: `/api/health` in Settings → Deploy (Railway's config-as-code
+  file is deprecated and stops working on 2026-12-01, so use the dashboard).
+- Memory: at least 1 GB. Chromium plus a recording page is the peak consumer; a
+  512 MB replica gets OOM-killed mid-run.
+- Volume: not needed for recordings or exports — they go to S3. Never point
+  `S3_BUCKET` at a local path on a host with an ephemeral disk.
+- A `connection refused` healthcheck line while the replica is still booting is
+  normal — the check is retried until `Application startup complete`. Repeated
+  failures after that are either the port mismatch above or a client that only
+  speaks IPv6, which `serve.py` now covers.
 
 ## 3. API on Vercel: works without the browser
 
@@ -114,7 +141,8 @@ recording at the function duration cap.
 1. `GET /api/ready` → `browser.ready` true and the Mongo/storage probes green.
 2. Settings → *Test recording browser* passes (it launches and closes Chromium).
 3. One short recording end to end, then the published share link and a
-   password-protected review link.
+   password-protected review link. If the run stays `queued`, no worker is
+   claiming it: check `EMBEDDED_WORKER` (see §2) and `APP_ENV`.
 4. Confirm `CORS_ORIGINS` and `CLERK_AUTHORIZED_PARTIES` name the deployed
    frontend origin exactly — a mismatch shows up as a failed sign-in or a CORS
    error only in production.
