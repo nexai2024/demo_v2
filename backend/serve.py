@@ -34,10 +34,14 @@ def main() -> None:
     sockets = [_bind("0.0.0.0", port)]
     try:
         sockets.append(_bind("::", port))
-    except OSError:
+    except OSError as exc:
         # No IPv6 on this host/namespace: IPv4 alone still serves every client
         # that reaches us through the platform proxy.
-        pass
+        print(f"serve: IPv6 bind failed ({exc}); serving IPv4 only", flush=True)
+    # uvicorn does not log the bound address when it is handed sockets, so say
+    # it here: this is the line to look for in container logs when a platform
+    # probe reports that nothing is listening.
+    print(f"serve: listening on 0.0.0.0:{port} (PORT={port})", flush=True)
     uvicorn.Server(uvicorn.Config(app)).run(sockets=sockets)
 
 

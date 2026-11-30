@@ -88,9 +88,11 @@ Railway builds with the `Dockerfile` automatically when it finds one, so the
 service just needs Root Directory `backend` and the variables from
 `backend/.env.example`.
 
-- Listen port: the image reads `PORT` (default 8080). Set `PORT` on the service
-  and make the generated domain / healthcheck target the same port, otherwise the
-  proxy has nothing to route to.
+- Listen port: leave `PORT` undeclared. Railway injects `PORT=8080` at runtime
+  and healthchecks that same port; `serve.py` reads it and falls back to 8080 when
+  it is empty. Only declare `PORT` if you also point the generated domain's
+  target port at that value — a mismatch is the usual "Application failed to
+  respond".
 - Healthcheck path: `/api/health` in Settings → Deploy (Railway's config-as-code
   file is deprecated and stops working on 2026-12-01, so use the dashboard).
 - Memory: at least 1 GB. Chromium plus a recording page is the peak consumer; a
@@ -145,4 +147,9 @@ recording at the function duration cap.
    claiming it: check `EMBEDDED_WORKER` (see §2) and `APP_ENV`.
 4. Confirm `CORS_ORIGINS` and `CLERK_AUTHORIZED_PARTIES` name the deployed
    frontend origin exactly — a mismatch shows up as a failed sign-in or a CORS
-   error only in production.
+   error only in production. A missing origin looks like `Response to preflight
+   request doesn't pass access control check` / `No 'Access-Control-Allow-Origin'
+   header` on a request the backend answers with `400 Disallowed CORS origin`:
+   append the origin to `CORS_ORIGINS` (`https://host[:port]`, comma-separated,
+   no path or trailing slash) and redeploy. The parsed list is logged at startup
+   as `CORS allowlist (from CORS_ORIGINS): [...]` — read it first when debugging.

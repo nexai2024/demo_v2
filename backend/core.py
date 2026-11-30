@@ -224,6 +224,8 @@ def config_problems() -> list[str]:
             problems.append("CLERK_PUBLISHABLE_KEY is not set (required when AUTH_PROVIDER=clerk)")
         if not os.environ.get("CLERK_WEBHOOK_SIGNING_SECRET"):
             problems.append("Clerk webhooks are not configured (CLERK_WEBHOOK_SIGNING_SECRET); user and billing sync will be stale")
+    if not (os.environ.get("NCB_INSTANCE") and (os.environ.get("NCB_SECRET_KEY") or os.environ.get("NCB_API_KEY"))):
+        problems.append("NCB_INSTANCE / NCB_SECRET_KEY are not set (password sign-in at /api/auth/login returns 503)")
     if not os.environ.get("OPENAI_API_KEY"):
         problems.append("OPENAI_API_KEY is not set (AI features disabled)")
     if not os.environ.get("WEBHOOK_CRON_SECRET"):

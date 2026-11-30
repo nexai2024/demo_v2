@@ -1,5 +1,7 @@
+import logging
 import os
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from core import DEFAULT_PREFS, db, get_current_user, now
@@ -7,6 +9,38 @@ from ncb import auth_call, auth_session
 from pydantic import BaseModel, EmailStr, Field
 
 router = APIRouter(prefix="/api/auth")
+logger = logging.getLogger("auth")
+
+_AUTH_UNCONFIGURED = ("Password sign-in is not configured on this server "
+                      "(NCB_INSTANCE / NCB_SECRET_KEY are unset)")
+_AUTH_UNREACHABLE = "The authentication service is unreachable, try again shortly"
+
+
+def _upstream_http_error(exc: Exception) -> HTTPException:
+    """Turn an upstream config/transport failure into a JSON 503.
+
+    An unhandled error here escapes the app as a bare 500 with no CORS headers,
+    so the browser reports it as a CORS failure and the real cause is invisible.
+    """
+    if isinstance(exc, RuntimeError):
+        logger.error("auth service is not configured: %s", exc)
+        return HTTPException(503, _AUTH_UNCONFIGURED)
+    logger.error("auth service unreachable: %s", exc)
+    return HTTPException(503, _AUTH_UNREACHABLE)
+
+
+async def _auth_call(path: str, headers: dict, body: dict | None = None):
+    try:
+        return await auth_call(path, headers, body)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        raise _upstream_http_error(exc) from exc
+
+
+async def _auth_session(headers: dict) -> dict | None:
+    try:
+        return await auth_session(headers)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        raise _upstream_http_error(exc) from exc
 
 
 class RegisterIn(BaseModel):
@@ -98,12 +132,12 @@ async def _headers(request: Request) -> dict:
 
 @router.post("/register")
 async def register(body: RegisterIn, request: Request, response: Response):
-    upstream = await auth_call("sign-up/email", await _headers(request),
-                               {"email": body.email.lower(), "password": body.password, "name": body.name.strip()})
+    upstream = await _auth_call("sign-up/email", await _headers(request),
+                                {"email": body.email.lower(), "password": body.password, "name": body.name.strip()})
     if upstream.status_code >= 400:
         raise HTTPException(400, _message(upstream))
     _apply_cookies(response, upstream, _https(request))
-    session = _user_from_body(upstream) or await auth_session(
+    session = _user_from_body(upstream) or await _auth_session(
         {"cookie": _cookie_header(upstream), "origin": request.headers.get("origin", "")})
     if not session:
         raise HTTPException(400, "Account was created but the session could not be read")
@@ -131,12 +165,12 @@ def _user_from_body(upstream) -> dict | None:
 
 @router.post("/login")
 async def login(body: LoginIn, request: Request, response: Response):
-    upstream = await auth_call("sign-in/email", await _headers(request),
-                               {"email": body.email.lower(), "password": body.password})
+    upstream = await _auth_call("sign-in/email", await _headers(request),
+                                {"email": body.email.lower(), "password": body.password})
     if upstream.status_code >= 400:
         raise HTTPException(401, _message(upstream) or "Invalid email or password")
     _apply_cookies(response, upstream, _https(request))
-    session = _user_from_body(upstream) or await auth_session(
+    session = _user_from_body(upstream) or await _auth_session(
         {"cookie": _cookie_header(upstream), "origin": request.headers.get("origin", "")})
     if not session:
         raise HTTPException(401, "Invalid email or password")
@@ -150,14 +184,14 @@ async def me(user: dict = Depends(get_current_user)):
 
 @router.post("/refresh")
 async def refresh(request: Request):
-    if not await auth_session(dict(request.headers)):
+    if not await _auth_session(dict(request.headers)):
         raise HTTPException(401, "Session expired")
     return {"ok": True}
 
 
 @router.post("/logout")
 async def logout(request: Request, response: Response):
-    upstream = await auth_call("sign-out", await _headers(request), {})
+    upstream = await _auth_call("sign-out", await _headers(request), {})
     _apply_cookies(response, upstream, _https(request))
     https = _https(request)
     for name in ("better-auth.session_token", "better-auth.session_data", "access_token", "refresh_token", "session_token"):
