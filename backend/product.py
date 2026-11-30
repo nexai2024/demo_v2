@@ -94,31 +94,239 @@ def _ts(ms: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{milli:03d}"
 
 
+# ---------- Playwright import ----------
+#
+# ``parse_playwright`` reads a pasted Playwright test and returns studio steps.
+# It is a reader, not a JavaScript parser: every statement is reduced to a
+# *shape* (the statement lowercased, with each string literal replaced by
+# §N) and matched against the patterns below. That covers single and double
+# quotes, Python's ``get_by_role`` spelling, extra whitespace, and chained
+# calls split across lines, without adding a JS parser to the API image.
+#
+# Supported constructs (anything else is ignored):
+#   page.goto(url)                                -> goto
+#   page.locator(sel).click()                     -> click (dblclick/check too)
+#   page.locator(sel).hover()                     -> hover
+#   page.locator(sel).fill(text) / .type(text)    -> type
+#   page.locator(sel).press(key)                  -> press
+#   getByRole|getByText|getByLabel|getByPlaceholder|getByTestId(...) + above
+#   page.click(sel) / page.fill(sel, text)        -> click / type (two-argument)
+#   page.mouse.wheel(0, px), evaluate(scrollBy…) -> scroll
+#   page.waitForTimeout(ms)                       -> wait
+#   expect(locator).toContainText(text)            -> assert
+#
+# Playwright locators are mapped onto the selector strings the recorder
+# resolves through ``engine._locate``: ``role=…[name="…"]``, ``text=…`` or CSS.
+_PW_TOKEN = "§"
+_PW_STRING = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+_PW_COMMENT_OR_STRING = re.compile(
+    r"""(?P<str>(['"])(?:\\.|(?!\2).)*\2)|/\*.*?\*/|//[^\n]*""", re.S)
+_PW_LOCATOR = (
+    r"(?:"
+    r"locator\s*\(\s*§(?P<css>\d+)\s*\)"
+    r"|get_?by_?role\s*\(\s*§(?P<role>\d+)\s*(?:,\s*(?P<opts>\{[^}]*\}|[^)]*))?\s*\)"
+    r"|get_?by_?text\s*\(\s*§(?P<text>\d+)\s*\)"
+    r"|get_?by_?label\s*\(\s*§(?P<label>\d+)\s*\)"
+    r"|get_?by_?placeholder\s*\(\s*§(?P<placeholder>\d+)\s*\)"
+    r"|get_?by_?test_?id\s*\(\s*§(?P<testid>\d+)\s*\)"
+    r")"
+    r"(?:\s*\.\s*(?:first|last|nth)\s*\([^)]*\))?"
+)
+_PW_ACTION = re.compile(
+    _PW_LOCATOR
+    + r"\s*\.\s*(?P<act>click|dblclick|hover|fill|type|press|check|uncheck)"
+    r"\s*\(\s*(?:§(?P<arg>\d+))?[^)]*\)"
+)
+_PW_PAGE_CALL = re.compile(
+    r"\bpage\s*\.\s*(?P<act>click|dblclick|hover|fill|type|press|check|select_option)"
+    r"\s*\(\s*§(?P<sel>\d+)\s*(?:,\s*§(?P<arg>\d+))?\s*\)"
+)
+
+
+def _pw_statements(source: str) -> list[str]:
+    """Split a test into one-line statements, keeping chained calls whole."""
+    def keep_strings(match: re.Match) -> str:
+        return match.group("str") if match.group("str") else " "
+
+    text = _PW_COMMENT_OR_STRING.sub(keep_strings, source or "")
+    text = re.sub(r"\bawait\b", " ", text)
+    joined: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if pending and (line.startswith(".") or pending.count("(") > pending.count(")")):
+            pending = f"{pending} {line}"
+            continue
+        if pending:
+            joined.append(pending)
+        pending = line
+    if pending:
+        joined.append(pending)
+    out: list[str] = []
+    for chunk in joined:
+        for piece in chunk.split(";"):
+            piece = re.sub(r"\s+", " ", piece).strip()
+            if piece:
+                out.append(piece)
+    return out
+
+
+def _pw_shape(statement: str) -> tuple[str, list[str]]:
+    """Lowercased statement with every string literal swapped for §N."""
+    values: list[str] = []
+
+    def swap(match: re.Match) -> str:
+        values.append(match.group(2))
+        return f"{_PW_TOKEN}{len(values) - 1}"
+
+    return _PW_STRING.sub(swap, statement).lower(), values
+
+
+def _pw_attr(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def _pw_role_name(opts: str, values: list[str]) -> str:
+    found = re.search(r"name\s*[:=]\s*§(\d+)", opts or "")
+    return values[int(found.group(1))].strip() if found else ""
+
+
+def _pw_selector(match: re.Match, values: list[str]) -> tuple[str | None, list[str]]:
+    """Map one Playwright locator onto a recorder selector plus fallbacks."""
+    if match.group("css") is not None:
+        return values[int(match.group("css"))].strip(), []
+    # Each primary below is the form measured to resolve exactly the elements
+    # Playwright's own locator resolves (tests/test_import_locators.py): getByRole
+    # matches a name substring, so the role selector needs [name*="…"i];
+    # getByLabel also reads <label for>, which only internal:label covers;
+    # getByPlaceholder is case-insensitive and substring.
+    #
+    # internal:label is a Playwright-internal engine, not documented selector
+    # syntax, so it is the one mapping here that could change under an upgrade.
+    # The fallbacks are what keep such a step working then, and the fidelity
+    # test compares this selector against get_by_label on every run, so a change
+    # fails in CI rather than in a customer's recording.
+    if match.group("role") is not None:
+        role = values[int(match.group("role"))].strip()
+        name = _pw_role_name(match.group("opts") or "", values)
+        if not name:
+            return f"role={role}", []
+        escaped = _pw_attr(name)
+        return (f'role={role}[name*="{escaped}"i]',
+                [f'role={role}[name="{escaped}"i]', f"text={name}"])
+    if match.group("text") is not None:
+        return f"text={values[int(match.group('text'))].strip()}", []
+    if match.group("label") is not None:
+        label = values[int(match.group("label"))].strip()
+        escaped = _pw_attr(label)
+        return (f'internal:label="{escaped}"',
+                [f'[aria-label="{escaped}"]', f'label:text-is("{escaped}") + input'])
+    if match.group("placeholder") is not None:
+        value = values[int(match.group("placeholder"))].strip()
+        escaped = _pw_attr(value)
+        return f'[placeholder*="{escaped}" i]', [f'[placeholder="{escaped}" i]']
+    if match.group("testid") is not None:
+        value = values[int(match.group("testid"))].strip()
+        return f'[data-testid="{_pw_attr(value)}"]', []
+    return None, []
+
+
+def _pw_label(selector: str) -> str:
+    """A short human label for a caption, taken from the selector itself."""
+    named = re.search(r'\[name\*?="([^"]*)"', selector)
+    if named:
+        return named.group(1)
+    if selector.startswith("text="):
+        return selector[5:]
+    return selector[:48]
+
+
+def _pw_make(action: str, selector: str, fallbacks: list[str], caption: str, text: str | None = None) -> dict:
+    step = {"action": action, "selector": selector, "caption": caption, "voiceover": ""}
+    if fallbacks:
+        step["fallback_selectors"] = fallbacks
+    if text is not None:
+        step["text"] = text
+    return step
+
+
+def _pw_action_step(act: str, selector: str | None, arg: str, fallbacks: list[str]) -> dict | None:
+    if not selector:
+        return None
+    label = _pw_label(selector)
+    if act in {"click", "dblclick", "check", "uncheck"}:
+        return _pw_make("click", selector, fallbacks, f"Click {label}")
+    if act == "hover":
+        return _pw_make("hover", selector, fallbacks, f"Hover {label}")
+    if act in {"fill", "type"}:
+        return _pw_make("type", selector, fallbacks, f"Type into {label}", arg)
+    if act == "press":
+        key = arg or "Enter"
+        return {"action": "press", "text": key, "selector": "body", "caption": f"Press {key}", "voiceover": ""}
+    return None
+
+
+def _pw_step(shape: str, values: list[str]) -> dict | None:
+    """One step for one statement, or None when the statement is not a demo action."""
+    goto = re.search(r"\.\s*goto\s*\(\s*§(\d+)", shape)
+    if goto:
+        url = values[int(goto.group(1))].strip()
+        return {"action": "goto", "url": url, "caption": f"Open {url}", "voiceover": ""}
+
+    key = re.search(r"keyboard\s*\.\s*press\s*\(\s*§(\d+)", shape)
+    if key:
+        pressed = values[int(key.group(1))].strip()
+        return {"action": "press", "text": pressed, "selector": "body",
+                "caption": f"Press {pressed}", "voiceover": ""}
+
+    call = _PW_PAGE_CALL.search(shape)
+    if call:
+        act = call.group("act")
+        selector = values[int(call.group("sel"))].strip()
+        arg = values[int(call.group("arg"))] if call.group("arg") else ""
+        if act == "press" and not arg:
+            return _pw_action_step("press", "body", selector, [])
+        return _pw_action_step(act, selector, arg, [])
+
+    match = _PW_ACTION.search(shape)
+    if match:
+        selector, fallbacks = _pw_selector(match, values)
+        arg = values[int(match.group("arg"))] if match.group("arg") else ""
+        return _pw_action_step(match.group("act"), selector, arg, fallbacks)
+
+    wheel = re.search(r"wheel\s*\(\s*-?\d+\s*,\s*(-?\d+)\s*\)", shape)
+    if wheel:
+        amount = int(wheel.group(1))
+        return {"action": "scroll", "amount": amount, "caption": f"Scroll {amount}px", "voiceover": ""}
+
+    script = re.search(r"evaluate\s*\(\s*§(\d+)", shape)
+    if script:
+        by = re.search(r"scroll(?:by|to)?\s*\(\s*[^,]*,\s*(-?\d+)", values[int(script.group(1))].lower())
+        if by:
+            amount = int(by.group(1))
+            return {"action": "scroll", "amount": amount, "caption": f"Scroll {amount}px", "voiceover": ""}
+
+    pause = re.search(r"wait_?for_?timeout\s*\(\s*(\d+)", shape)
+    if pause:
+        ms = max(0, min(int(pause.group(1)), 30000))
+        return {"action": "wait", "wait_ms": ms, "caption": f"Pause {ms}ms", "voiceover": ""}
+
+    expectation = re.search(r"to_?(?:contain_?text|have_?text)\s*\(\s*§(\d+)", shape)
+    if expectation:
+        expected = values[int(expectation.group(1))].strip()
+        return {"action": "assert", "text": expected,
+                "caption": f"Verify “{expected}”", "voiceover": ""}
+    return None
+
+
 def parse_playwright(source: str) -> list[dict]:
     steps = []
-    for raw in source.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        goto = re.search(r"""\.goto\(\s*['\"]([^'\"]+)['\"]""", line)
-        if goto:
-            steps.append({"action": "goto", "url": goto.group(1), "caption": f"Open {goto.group(1)}", "voiceover": ""})
-            continue
-        fill = re.search(r"""\.fill\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]*)['\"]""", line)
-        if fill:
-            steps.append({"action": "type", "selector": fill.group(1), "text": fill.group(2), "caption": f"Type into {fill.group(1)}", "voiceover": ""})
-            continue
-        role = re.search(r"""get_by_role\(\s*['\"]([^'\"]+)['\"]\s*,\s*name\s*=\s*['\"]([^'\"]+)['\"]\)\s*\.click""", line)
-        if role:
-            steps.append({"action": "click", "selector": f"role={role.group(1)}[name=\"{role.group(2)}\"]", "caption": role.group(2), "voiceover": ""})
-            continue
-        click = re.search(r"""\.click\(\s*['\"]([^'\"]+)['\"]""", line)
-        if click:
-            steps.append({"action": "click", "selector": click.group(1), "caption": f"Click {click.group(1)}", "voiceover": ""})
-            continue
-        press = re.search(r"""\.press\(\s*['\"]([^'\"]+)['\"]""", line)
-        if press:
-            steps.append({"action": "press", "text": press.group(1), "selector": "body", "caption": f"Press {press.group(1)}", "voiceover": ""})
+    for statement in _pw_statements(source):
+        step = _pw_step(*_pw_shape(statement))
+        if step:
+            steps.append(step)
     return steps
 
 

@@ -229,3 +229,43 @@ def test_quota_falls_back_to_second_model(monkeypatch):
     monkeypatch.setattr(ai, "_post", fake_post)
     assert asyncio.run(ai.ask_json("s", "p", "x")) == {"ok": True}
     assert len(seen) == 2 and seen[0] != seen[1]
+
+
+class _FakeLocator:
+    def __init__(self, page, selector):
+        self.page, self.selector = page, selector
+
+    async def count(self):
+        if self.selector in self.page.broken:
+            raise RuntimeError("invalid selector")
+        return self.page.matches.get(self.selector, 0)
+
+
+class _FakePage:
+    """Enough of a Playwright page for the preflight decision and nothing else."""
+
+    def __init__(self, matches, broken=()):
+        self.matches, self.broken = matches, set(broken)
+
+    def locator(self, selector):
+        return _FakeLocator(self, selector)
+
+
+def test_preflight_resolves_the_primary_then_the_fallbacks():
+    page = _FakePage({"#save": 1, "#gone": 0, "text=Save": 2})
+    assert asyncio.run(engine._resolve_candidates(page, {"selector": "#save"})) == (1, "#save", "primary")
+    step = {"selector": "#gone", "fallback_selectors": ["text=Save"]}
+    assert asyncio.run(engine._resolve_candidates(page, step)) == (2, "text=Save", "fallback 1")
+    assert asyncio.run(engine._resolve_candidates(page, {"selector": "#nav"})) == (0, "#nav", "")
+
+
+def test_preflight_survives_an_invalid_selector():
+    page = _FakePage({"#save": 1}, broken={"bad["})
+    step = {"selector": "bad[", "fallback_selectors": ["#save"]}
+    assert asyncio.run(engine._resolve_candidates(page, step)) == (1, "#save", "fallback 1")
+
+
+def test_preflight_rows_share_one_schema():
+    row = engine._preflight_row(3, "click", "found", "#save", 1, via="primary", resolved="#save")
+    assert set(row) == {"index", "action", "status", "selector", "count", "via", "resolved_selector"}
+    assert engine._preflight_row(4, "goto", "ok") == {"index": 4, "action": "goto", "status": "ok"}

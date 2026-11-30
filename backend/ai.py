@@ -108,8 +108,12 @@ Allowed actions:
 Selector rules (Playwright selector syntax):
 - Prefer selectors from the PAGE ELEMENTS list when provided (ids, data-testid, name, placeholder, visible text).
 - Good examples: "#email", "[data-testid=save-btn]", "input[name=q]", "text=Sign in", "role=button[name=\\"Save\\"]", "a:has-text(\\"Pricing\\")", "li:has-text(\\"Buy milk\\") input.toggle".
+- Locator priority, first that exists on the page: 1. role=button[name="Save"] (or link, textbox, checkbox) when the PAGE ELEMENTS list gives readable text. 2. [data-testid="save-btn"], input[name=q] or #email. 3. text=Sign in for links and plain buttons with distinctive copy. 4. A short CSS path anchored on a stable id or name.
+- Never use nth-child, :r1:, css-1x2y3z, sc-*, or a class hash. A selector must describe what the viewer sees, not where it sits in the DOM, so renaming a layout cannot break it.
 - For every click/type/hover add 1-3 "fallback_selectors" using a DIFFERENT strategy (text vs css vs role).
+- Prefer what a person would say to find the control (its role and label, its visible copy) over anything positional.
 - Never invent long brittle CSS chains or generated class names.
+- Never point two steps at the same selector unless the demo really clicks the same control twice.
 
 Narration rules — the line must match the picture, and it must sound like a story:
 - The click frame is the screen BEFORE the click. Describe what is already visible. The next step describes the result.
@@ -132,7 +136,8 @@ Never write click, open, navigate, scroll, hover, press, type, or go to. Keep th
 
 REPAIR_SYSTEM = """You fix failing Playwright selectors for a browser automation step. You receive the step, the error, and a list of visible interactive elements on the page.
 Return ONLY JSON: {"selector": "...", "fallback_selectors": ["..."], "reason": "one short sentence"}.
-Use Playwright selector syntax (css, text=, role=, :has-text()). Pick the element that best matches the step's intent (caption/voiceover)."""
+Use Playwright selector syntax (css, text=, role=, :has-text()). Pick the element that best matches the step's intent (caption/voiceover).
+Order of preference: role=<role>[name="<visible name>"] first, then [data-testid=...] / #id / [name=...], then text=<copy>, then a short css path. Never return the selector that just failed, never use nth-child or generated class names, and give each fallback a different engine than the primary."""
 
 
 def _parse_json(text: str) -> dict:
@@ -174,12 +179,46 @@ CHANGELOG_SYSTEM = SYSTEM + """
 The draft is a product changelog or release note. Visit only the screens those notes mention. The first step is still a goto to the target URL. Do not open a search engine."""
 
 
+ELEMENT_BUDGET = 9000
+BRIEF_BUDGET = 2000
+
+
+def _json_excerpt(value, budget: int, key: str) -> str:
+    """JSON for a prompt, trimmed by whole members so it always parses.
+
+    Slicing ``json.dumps(...)`` hands the model a broken document at the moment
+    it has to pick a selector, and keeps whichever elements happen to sort first
+    rather than the ones on the page being described. Dropping whole items and
+    saying how many were left out keeps the payload valid and honest.
+    """
+    text = json.dumps(value)
+    if len(text) <= budget:
+        return text
+    reserve = 200  # room for the marker keys and their counts
+    if isinstance(value, list):
+        kept = []
+        for item in value:
+            if len(json.dumps({key: kept + [item], "omitted": 0})) + reserve > budget:
+                break
+            kept.append(item)
+        return json.dumps({key: kept, "omitted": len(value) - len(kept)})
+    if isinstance(value, dict):
+        kept = {}
+        for name, item in value.items():
+            if len(json.dumps({key: {**kept, name: item}, "omitted_keys": []})) + reserve > budget:
+                break
+            kept[name] = item
+        return json.dumps({key: kept, "omitted_keys": [n for n in value if n not in kept]})
+    return json.dumps({key: str(value)[: budget - reserve * 2]})
+
+
 async def generate_script(draft: str, target_url: str, elements: list, session_id: str, brief: dict | None = None) -> dict:
     prompt = f"TARGET URL: {target_url}\n\nDRAFT:\n{draft}\n"
     if brief:
-        prompt += "\nPAGE BRIEF (what the live page says about itself):\n" + json.dumps(brief)[:2000]
+        prompt += "\nPAGE BRIEF (what the live page says about itself):\n" + _json_excerpt(brief, BRIEF_BUDGET, "brief")
     if elements:
-        prompt += "\nPAGE ELEMENTS found on the target URL (use these for selectors):\n" + json.dumps(elements)[:9000]
+        prompt += ("\nPAGE ELEMENTS found on the target URL (use these for selectors):\n"
+                   + _json_excerpt(elements, ELEMENT_BUDGET, "elements"))
     return await ask_json(SYSTEM, prompt, session_id)
 
 
@@ -197,7 +236,7 @@ async def rewrite_narration(steps: list, instruction: str, session_id: str) -> l
 
 async def repair_selector(step: dict, elements: list, session_id: str) -> dict:
     info = {k: step.get(k) for k in ("action", "selector", "fallback_selectors", "caption", "voiceover", "error", "page_url")}
-    prompt = f"STEP:\n{json.dumps(info)}\n\nPAGE ELEMENTS:\n{json.dumps(elements)[:9000]}"
+    prompt = f"STEP:\n{json.dumps(info)}\n\nPAGE ELEMENTS:\n{_json_excerpt(elements, ELEMENT_BUDGET, 'elements')}"
     return await ask_json(REPAIR_SYSTEM, prompt, session_id)
 
 

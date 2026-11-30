@@ -1572,7 +1572,11 @@ async def import_playwright(pid: str, body: SourceIn, user: dict = Depends(get_c
     parsed = parse_playwright(body.source)
     steps = normalize_steps(parsed, p["target_url"])
     if not steps:
-        raise HTTPException(400, "No page.goto, click, or fill calls were found in that file")
+        raise HTTPException(
+            400,
+            "No page.goto, locator, click, hover, fill, or press calls were found in that file. "
+            "The importer reads goto, locator()/getBy*(), click, hover, fill, type, press, "
+            "mouse.wheel, waitForTimeout and expect(...).toContainText.")
     if ai is not None:
         try:
             edits = await ai.rewrite_narration(steps, cinematic.STORY_INSTRUCTION, f"imp_{pid}")
