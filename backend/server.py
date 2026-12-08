@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import time
 from contextlib import suppress
 from typing import Literal, Optional
 
@@ -26,6 +27,10 @@ try:
     import live as live_browser
 except ImportError:
     live_browser = None
+try:
+    import autonomous_agent
+except ImportError:
+    autonomous_agent = None
 try:
     import render
 except ImportError:
@@ -462,6 +467,89 @@ async def narrated_script(draft: str, target_url: str, elements: list, session_i
     return result, steps
 
 
+# ---------- goal-driven discovery ----------
+GOAL_DRAFT_RE = re.compile(r"^\s*goal\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def draft_goal(draft: str | None) -> str | None:
+    """A draft written as 'goal: show the billing upgrade flow' asks for
+    autonomous, goal-driven exploration instead of a pre-scripted click path."""
+    if not draft:
+        return None
+    match = GOAL_DRAFT_RE.match(draft.strip())
+    if not match:
+        return None
+    goal = " ".join(match.group(1).split())
+    return goal[:400] or None
+
+
+async def _goal_steps(project: dict, run_id: str, goal: str) -> list:
+    """Autonomously walk the product toward the goal on an authenticated
+    page, then hand the discovered steps to the normal record / voiceover /
+    export pipeline. Runs inside the durable worker (execute_run), so
+    browser timeouts cannot be cut short by a serverless request limit."""
+    pid = project["id"]
+    stored = await db.projects.find_one({"id": pid}, {"_id": 0}) or {}
+    login = vault.open_login(stored.get("login") or {}, pid)
+    storage = login.get("storage_state") or None
+    secrets = _collect_secrets(login, [])
+    await netpolicy.validate_url(project["target_url"])
+
+    preview_path = f"{APP_NAME}/u/{project['user_id']}/runs/{run_id}/preview.jpg"
+    preview_last = 0.0
+
+    async def on_preview(shot: bytes, url: str = "") -> None:
+        nonlocal preview_last
+        now = time.monotonic()
+        if now - preview_last < 0.35:
+            return
+        preview_last = now
+        try:
+            jpeg = await asyncio.to_thread(render.make_preview, shot)
+            await put_object(preview_path, jpeg, "image/jpeg")
+            await db.runs.update_one({"id": run_id}, {"$set": {
+                "preview_path": preview_path, "preview_url": url or "", "preview_at": now_iso()}})
+        except Exception:
+            logger.debug("goal run preview publish failed for %s", run_id, exc_info=True)
+
+    async def on_progress(msg: str) -> None:
+        await run_log(run_id, vault.scrub(msg, secrets))
+
+    async def should_stop() -> bool:
+        return await jobs.is_cancelled(run_id)
+
+    viewport_name = project.get("viewport") or "desktop"
+    viewport = VIEWPORTS["mobile" if viewport_name == "mobile" else "desktop"]
+    async with engine.page_session(viewport=viewport, storage_state=storage,
+                                   login=None if storage else login, on_preview=on_preview) as page:
+        raw = await autonomous_agent.explore_goal_steps(
+            page, project["target_url"], goal,
+            max_steps=int(os.environ.get("GOAL_MAX_STEPS", "16")),
+            min_scenes=int(os.environ.get("GOAL_MIN_SCENES", "10")),
+            on_preview=on_preview, on_progress=on_progress, should_stop=should_stop)
+    steps = normalize_steps(raw, project["target_url"])
+    if not steps:
+        raise ValueError("The goal walk found nothing to record. The page may block automation, "
+                         "or the goal is not reachable from the target URL.")
+    # Same story pass as the scripted pipeline: the walk's live captions are
+    # functional; this is what makes them read like a film.
+    if cinematic.needs_story_pass(steps):
+        try:
+            edits = await ai.rewrite_narration(steps, cinematic.STORY_INSTRUCTION, f"goal_{run_id}")
+            by_id = {e.get("id"): e for e in edits if e.get("id")}
+            for step in steps:
+                edit = by_id.get(step["id"])
+                if not edit:
+                    continue
+                step["caption"] = str(edit.get("caption") or step["caption"])[:90]
+                step["voiceover"] = str(edit.get("voiceover") or step["voiceover"])[:1000]
+                step["callout"] = ""
+            steps = cinematic.direct(steps)
+        except Exception as exc:
+            logger.warning("goal narration story pass skipped: %s", str(exc)[:160])
+    return steps
+
+
 # ---------- background jobs ----------
 def _collect_secrets(login: dict, steps: list) -> set[str]:
     found: set[str] = set()
@@ -541,9 +629,15 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
                     data["screenshot"], "image/jpeg")
                 upd["steps.$.health_failed_path"] = changed_path
         if not keep_old and not visual_shift:
-            upd["steps.$.hotspot"] = data.get("hotspot")
-            if data.get("hotspot"):
-                upd["steps.$.annotations"] = cinematic.stage_marks(step, data.get("hotspot"))
+            # Scroll and opening scenes carry no control box; the goal walk
+            # records a focus point for them — keep it instead of nulling.
+            hotspot = data.get("hotspot") or step.get("hotspot")
+            if data.get("hotspot") or step.get("action") in ("scroll", "goto"):
+                upd["steps.$.hotspot"] = hotspot
+                if hotspot:
+                    upd["steps.$.annotations"] = cinematic.stage_marks(step, hotspot)
+            elif hotspot is None:
+                upd["steps.$.hotspot"] = None
         if data.get("screenshot") and (keep_old or visual_shift):
             if keep_old:
                 failed_path = await put_object(f"{APP_NAME}/u/{project['user_id']}/{pid}/{step['id']}_health_{new_id()}.jpg", data["screenshot"], "image/jpeg")
@@ -754,22 +848,33 @@ async def job_voiceover(project: dict, run_id: str, final: bool = True) -> str:
 
 async def job_autopilot(project: dict, run_id: str) -> None:
     pid = project["id"]
+    phase = "script"
     try:
-        elements = []
-        await run_log(run_id, "Scanning the live page with Playwright...")
-        brief = {}
-        try:
-            reading = await engine.read_page(project["target_url"])
-            elements = reading.get("elements") or []
-            brief = reading.get("brief") or {}
-        except Exception as exc:
-            await run_log(run_id, f"Page scan skipped: {str(exc)[:120]}", "warn")
-        if await jobs.is_cancelled(run_id):
-            raise Cancelled()
-        await run_log(run_id, f"Reading the page and writing the narration ({len(elements)} live elements found)...")
-        result, steps = await narrated_script(project["draft"], project["target_url"], elements, f"auto_{pid}_{new_id()}", brief)
-        if not steps:
-            raise ValueError("AI returned no usable steps. Add more detail to your draft.")
+        goal = draft_goal(project.get("draft"))
+        use_goal = bool(goal) and autonomous_agent is not None and engine is not None and engine.is_configured()
+        if use_goal:
+            phase = "goal walk"
+            await run_log(run_id, f"Goal mode: exploring the product autonomously — {goal}")
+            try:
+                steps = await _goal_steps(project, run_id, goal)
+            except autonomous_agent.ExplorationCancelled:
+                raise Cancelled()
+        else:
+            elements = []
+            await run_log(run_id, "Scanning the live page with Playwright...")
+            brief = {}
+            try:
+                reading = await engine.read_page(project["target_url"])
+                elements = reading.get("elements") or []
+                brief = reading.get("brief") or {}
+            except Exception as exc:
+                await run_log(run_id, f"Page scan skipped: {str(exc)[:120]}", "warn")
+            if await jobs.is_cancelled(run_id):
+                raise Cancelled()
+            await run_log(run_id, f"Reading the page and writing the narration ({len(elements)} live elements found)...")
+            result, steps = await narrated_script(project["draft"], project["target_url"], elements, f"auto_{pid}_{new_id()}", brief)
+            if not steps:
+                raise ValueError("AI returned no usable steps. Add more detail to your draft.")
         steps = vault.seal_steps(steps, pid)
         project.update({"steps": steps, "thumbnail_path": None})
         await touch(pid, {"steps": steps, "status": "recording", "thumbnail_path": None})
@@ -781,7 +886,8 @@ async def job_autopilot(project: dict, run_id: str) -> None:
     except Exception as exc:
         logger.exception("autopilot scripting failed")
         await touch(pid, {"status": "draft" if not project.get("steps") else project.get("status", "draft")})
-        return await finish_run(run_id, pid, "failed", f"AI scripting failed: {ai_error(exc)}")
+        label = f"Goal exploration failed: {ai_error(exc)}" if phase == "goal walk" else f"AI scripting failed: {ai_error(exc)}"
+        return await finish_run(run_id, pid, "failed", label)
     if await job_record(project, run_id, None, final=False) != "completed":
         return
     if project.get("narration_mode") != "captions":
@@ -2080,6 +2186,32 @@ def _require_published(project: dict) -> dict:
     if not view:
         raise HTTPException(404, "This demo has not been published yet")
     return view
+
+
+@api.get("/demo")
+async def sample_demo():
+    """The sample tour written by scripts/seed_demo.py, if it is present.
+
+    Public on purpose: the dashboard shows it as a reference card, and a fresh
+    clone can open the finished tour before anyone signs in. ``available: false``
+    is a normal answer, not an error, so the UI never has to handle a 404 here.
+    """
+    row = await db.projects.find_one({"is_demo": True, "is_public": True, "is_deleted": False}, {"_id": 0})
+    view = public_view(row) if row else None
+    steps = (view or {}).get("steps") or []
+    if not steps:
+        return {"available": False}
+    first = steps[0]
+    share_id = row.get("share_id")
+    return {
+        "available": True,
+        "name": view.get("name") or row.get("name"),
+        "share_id": share_id,
+        "step_count": len(steps),
+        "seeded_at": row.get("updated_at"),
+        "thumbnail": (f"/public/{share_id}/steps/{first['id']}/thumb"
+                      if share_id and first.get("id") and first.get("screenshot_path") else None),
+    }
 
 
 @api.get("/public/products/{slug}")

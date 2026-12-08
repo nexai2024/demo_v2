@@ -73,6 +73,7 @@ export default function Dashboard() {
   const [notes, setNotes] = useState([]);
   const [toDelete, setToDelete] = useState(null);
   const [loadError, setLoadError] = useState("");
+  const [sample, setSample] = useState(null);
 
   const load = () => {
     setLoadError("");
@@ -83,6 +84,9 @@ export default function Dashboard() {
   };
   useEffect(() => { load(); }, [view]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { api.get("/notifications").then((r) => setNotes((Array.isArray(r.data) ? r.data : []).filter((n) => !n.read))).catch(() => {}); }, []);
+  // The sample tour seeded by scripts/seed_demo.py belongs to no signed-in user,
+  // so it is never in /projects. Show it as a reference card instead.
+  useEffect(() => { api.get("/demo").then(({ data }) => setSample(data?.available ? data : null)).catch(() => {}); }, []);
 
   const hosts = useMemo(() => [...new Set((Array.isArray(projects) ? projects : []).map((p) => { try { return new URL(p.target_url).host; } catch { return ""; } }).filter(Boolean))], [projects]);
   const shown = useMemo(() => (Array.isArray(projects) ? projects : []).filter((p) => {
@@ -133,6 +137,21 @@ export default function Dashboard() {
           { id: "narrate", label: "Narrate", detail: "Voice on Play", state: "wait" },
           { id: "share", label: "Share", detail: "Player and export", state: "wait" },
         ]} />
+        {sample && (
+          <div className="mt-6 surface flex flex-col sm:flex-row gap-4 p-4" data-testid="sample-tour-card">
+            {sample.thumbnail && (
+              <img src={`${API}${sample.thumbnail}`} alt="" loading="lazy" decoding="async" className="w-full sm:w-56 shrink-0 rounded-lg border border-slate-800 aspect-[16/10] object-cover object-top" />
+            )}
+            <div className="flex-1 min-w-0 flex flex-col justify-center">
+              <p className="eyebrow">Sample tour</p>
+              <h2 className="font-semibold mt-1 truncate">{sample.name}</h2>
+              <p className="text-sm text-slate-400 mt-1">{sample.step_count} steps, already published. Seeded by <code className="font-mono text-xs">scripts/demo.sh</code>, so you can see a finished tour before recording your own.</p>
+            </div>
+            <div className="flex items-center">
+              <Link to={`/share/${sample.share_id}`} className="btn-primary" data-testid="sample-tour-open">Open the sample</Link>
+            </div>
+          </div>
+        )}
         {loadError && (
           <div className="mt-6 surface flex flex-wrap items-center justify-between gap-3 p-4" role="alert" data-testid="projects-load-error">
             <p className="text-sm text-rose-200">{loadError}</p>

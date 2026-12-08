@@ -467,7 +467,9 @@ def build_mp4(frames: list, with_audio: bool, zoom: bool = True) -> bytes:
                 each = glide / len(pictures)
                 hold = max(1.6, secs - glide)
                 slide = _slideshow(tmp, f"slide{i}", pictures, [each] * len(pictures) + [hold])
-            do_zoom = zoom and not slide and step.get("hotspot") and step.get("action") in ("click", "hover", "type")
+            # Autozoom on any hotspot-bearing scene; scroll scenes only when
+            # there is no motion-glide slideshow playing for them.
+            do_zoom = zoom and not slide and step.get("hotspot") and step.get("action") in ("click", "hover", "type", "scroll")
             base_path, over_path = os.path.join(tmp, f"b{i}.png"), os.path.join(tmp, f"o{i}.png")
             if slide:
                 cmd = [FFMPEG, "-y", "-i", slide]

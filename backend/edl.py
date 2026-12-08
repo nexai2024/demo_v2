@@ -30,7 +30,9 @@ def _frames(seconds: float) -> int:
 def _camera(step: dict, duration_frames: int) -> dict | None:
     """Spring-zoom toward the step's hotspot, Screen Studio style."""
     hotspot = step.get("hotspot")
-    if not hotspot or step.get("action") not in ("click", "hover", "type"):
+    # Scroll scenes zoom on their focus point (autozoom); the opening goto
+    # stays a wide establishing shot.
+    if not hotspot or step.get("action") not in ("click", "hover", "type", "scroll"):
         return None
     try:
         w = float(hotspot.get("width") or 0)

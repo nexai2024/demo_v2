@@ -11,6 +11,62 @@ for every scan, recording and live pane. That second part drives the topology:
 Running the API on Vercel alone is possible for non-browser features only; see
 §3 for the exact limitation.
 
+## Local development (one command)
+
+```bash
+./scripts/dev.sh
+```
+
+It picks a free port, starts `backend/.venv/bin/python serve.py` on it, waits for
+`/api/health` to answer, then starts Vite with `BACKEND_PROXY_URL` pointing at
+that port. The SPA keeps calling `/api` on its own origin, so the dev proxy
+makes the hop: no `VITE_BACKEND_URL` and no `CORS_ORIGINS` edit are needed.
+Ctrl-C stops both processes.
+
+- `API_PORT=8000 ./scripts/dev.sh` pins the API port instead of picking a free one.
+- The API log path is printed at startup and kept at
+  `${TMPDIR:-/tmp}/appshowcase-dev-api.log`.
+- Vite takes 3000 or the next free port and prints the URL to use.
+- Settings come from `backend/.env`; the script clears `VITE_BACKEND_URL` so a
+  stale value cannot send the SPA to a remote API. Set it yourself only when
+  you want that.
+- Expect `Refusing job claims: APP_ENV=development with remote MongoDB` in the
+  log: a local process deliberately does not consume production jobs.
+
+Manual equivalent, when you want each half in its own terminal:
+
+```bash
+cd backend && PORT=8000 .venv/bin/python serve.py
+cd frontend && BACKEND_PROXY_URL=http://127.0.0.1:8000 npm start
+```
+
+### Demo in a box
+
+```bash
+./scripts/demo.sh
+```
+
+Seeds a finished six-step sample project (“AppShowcase product tour”), then runs
+exactly what `./scripts/dev.sh` runs and opens `/share/demo-appshowcase` in the
+browser. Nothing is recorded and no sign-in is needed: the seeder draws its own
+screenshots with Pillow, uploads them through the normal storage layer (S3/R2,
+or the local fallback), and writes the `published` snapshot the share page reads.
+
+- `NO_OPEN=1 ./scripts/demo.sh` boots without launching a browser.
+- `./scripts/demo.sh --reseed` replaces the demo project without starting the stack.
+- `backend/.venv/bin/python scripts/seed_demo.py --remove` deletes it; the uploaded
+  images stay in the bucket.
+- It writes under the fixed project id `prj_demo_tour`, so re-seeding replaces one
+  row rather than piling up projects.
+- It refuses to run against what looks like production: `APP_ENV=production`, an
+  Atlas/`mongodb.net` `MONGO_URL`, or a non-local `S3_BUCKET`. Point
+  `backend/.env` at a local database, or pass `--allow-remote`
+  (`ALLOW_DEMO_SEED=1`) when you really mean that store. The refusal names only
+  hosts, never credentials.
+- Once seeded, the dashboard shows a **Sample tour** card (`GET /api/demo`) that
+  opens `/share/<share-id>`; the demo belongs to no account, so it never appears
+  in anyone's project list.
+
 ## 1. Frontend on Vercel
 
 1. Import the repository and set **Root Directory** to `frontend`.

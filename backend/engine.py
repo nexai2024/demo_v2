@@ -564,6 +564,54 @@ async def _connect_page(playwright, viewport: dict | None, storage_state: dict |
     return browser, context, await context.new_page()
 
 
+@contextlib.asynccontextmanager
+async def page_session(viewport: dict | None = None, storage_state: dict | None = None,
+                        login: dict | None = None, on_storage=None,
+                        on_preview: "Callable[[bytes, str], Awaitable[None]] | None" = None):
+    """A single authenticated, network-guarded page for callers that drive
+    the browser directly (goal-driven exploration, one-off inspection).
+
+    Mirrors run_steps' setup: driver, browser, guard, cursor, sign-in via
+    storage_state or the login recipe, plus the optional low-fps preview
+    stream. The caller yields a Page and does its own walking.
+    """
+    async with _driver() as (p, cap):
+        browser = None
+        preview_task = None
+        try:
+            browser, context, page = await _connect_page(p, viewport, storage_state)
+            cap.stop()
+            if not storage_state:
+                await _sign_in(page, login)
+                if on_storage is not None:
+                    try:
+                        await on_storage(await context.storage_state())
+                    except Exception:
+                        pass
+
+            async def preview_loop() -> None:
+                while True:
+                    await asyncio.sleep(0.5)
+                    try:
+                        shot = await page.screenshot(type="jpeg", quality=40)
+                        await on_preview(shot, page.url or "")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+
+            if on_preview is not None:
+                preview_task = asyncio.create_task(preview_loop())
+            yield page
+        finally:
+            if preview_task is not None:
+                preview_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await preview_task
+            if browser is not None:
+                await browser.close()
+
+
 ProgressFn = Callable[[int, dict, str, dict], Awaitable[None]]
 PreviewFn = Callable[[bytes, str], Awaitable[None]]
 
