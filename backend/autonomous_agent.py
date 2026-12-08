@@ -106,16 +106,51 @@ async def _clean_noise(page: Any) -> None:
 
 
 async def _collect_elements(page: Any, limit: int = 40) -> list[dict[str, Any]]:
-    """Visible interactive elements with a primary selector and fallbacks.
+    """Visible interactive elements with a unique primary selector and fallbacks.
 
-    The primary selector prefers stable hooks (data-tour, data-testid, id);
-    fallbacks use different strategies (text, role) so the recorded replay
-    survives minor UI changes — the same contract the scripted steps use.
+    The primary selector must resolve to EXACTLY ONE element: a generic
+    "a"/"button" selector makes every click land on the first match, so the
+    page never changes and the walk dead-ends. Stable hooks first
+    (data-tour, data-testid, name, id), then a unique CSS path, then an
+    explicitly scoped nth= selector. Fallbacks use different strategies
+    (text, role) so the recorded replay survives minor UI changes.
     """
     return await page.evaluate(
         """(maxCount) => {
             const w = window.innerWidth || 1280;
             const h = window.innerHeight || 800;
+
+            const cssPath = (el) => {
+                const parts = [];
+                let node = el;
+                while (node && node.nodeType === 1 && parts.length < 5) {
+                    let part = node.tagName.toLowerCase();
+                    if (node.id) { parts.unshift('#' + CSS.escape(node.id)); break; }
+                    const parent = node.parentElement;
+                    if (parent) {
+                        const sameTag = Array.from(parent.children)
+                            .filter((n) => n.tagName === node.tagName);
+                        if (sameTag.length > 1)
+                            part += `:nth-of-type(${sameTag.indexOf(node) + 1})`;
+                    }
+                    parts.unshift(part);
+                    node = parent;
+                }
+                return parts.join(' > ');
+            };
+
+            const uniqueSelector = (el, tag) => {
+                try {
+                    const path = cssPath(el);
+                    if (document.querySelectorAll(path).length === 1) return path;
+                } catch (e) {}
+                // Last resort: the element's index among all same-tag nodes.
+                const all = Array.from(document.querySelectorAll(tag));
+                const idx = all.indexOf(el);
+                if (idx >= 0) return `${tag} >> nth=${idx}`;
+                return tag;
+            };
+
             const nodes = Array.from(document.querySelectorAll(
                 'a, button, input, select, textarea, [role="button"], [role="link"], [data-testid], [data-tour]'
             ));
@@ -139,14 +174,22 @@ async def _collect_elements(page: Any, limit: int = 40) -> list[dict[str, Any]]:
 
                 const testid = el.getAttribute('data-testid');
                 const tour = el.getAttribute('data-tour');
-                const role = el.getAttribute('role') || (el.tagName === 'A' ? 'link' : (el.tagName === 'BUTTON' ? 'button' : null));
+                const role = el.getAttribute('role') ||
+                    (el.tagName === 'A' ? 'link' : (el.tagName === 'BUTTON' ? 'button' : null));
+                const tag = el.tagName.toLowerCase();
 
                 let selector;
                 if (tour) selector = `[data-tour="${tour.replace(/"/g, '&quot;')}"]`;
                 else if (testid) selector = `[data-testid="${testid.replace(/"/g, '&quot;')}"]`;
-                else if (el.name) selector = `${el.tagName.toLowerCase()}[name="${el.name}"]`;
+                else if (el.name) selector = `${tag}[name="${el.name}"]`;
                 else if (el.id) selector = `#${CSS.escape(el.id)}`;
-                else selector = el.tagName.toLowerCase();
+                else selector = uniqueSelector(el, tag);
+
+                // The click target must be unique; a selector matching many
+                // elements silently clicks the first one every time.
+                if (!selector.includes('nth=') && document.querySelectorAll(selector).length > 1) {
+                    selector = uniqueSelector(el, tag);
+                }
 
                 const fallbacks = [];
                 if (label && label.length >= 2 && label.length <= 60) {
@@ -161,7 +204,7 @@ async def _collect_elements(page: Any, limit: int = 40) -> list[dict[str, Any]]:
 
                 items.push({
                     index: items.length,
-                    tag: el.tagName.toLowerCase(),
+                    tag,
                     label,
                     selector,
                     fallbacks: fallbacks.slice(0, 3),
@@ -301,8 +344,8 @@ def _step_dict(action: str, plan: ActionPlan, chosen: dict | None, page_url: str
         "id": new_id("st_"),
         "action": action,
         "url": None,
-        "selector": (chosen or {}).get("selector"),
-        "fallback_selectors": (chosen or {}).get("fallbacks") or [],
+        "selector": (chosen or {}).get("selector") if action != "scroll" else None,
+        "fallback_selectors": ((chosen or {}).get("fallbacks") or []) if action != "scroll" else [],
         "text": plan.text if action == "type" else None,
         "sensitive": sensitive,
         "amount": plan.scroll_amount if action == "scroll" else 600,
@@ -387,6 +430,7 @@ async def explore_goal_steps(
     action_failures = 0
     done_votes = 0
     goal_covered = False
+    wrap_noted = False
     for _ in range(max_steps):
         if should_stop is not None and await should_stop():
             raise ExplorationCancelled()
@@ -487,6 +531,13 @@ async def explore_goal_steps(
             hotspot = await _focus_point(page)
         steps.append(_step_dict(plan.action, plan, chosen, page.url or "", hotspot=hotspot))
         await progress(f"Scene {len(steps)}/{min_scenes}: {plan.action} on '{label or plan.scroll_amount}' at {page.url or ''}")
+
+        if not wrap_noted and len(steps) >= min_scenes:
+            wrap_noted = True
+            history.append(
+                "SYSTEM: the baseline scene count is reached. Return action done on your next turn "
+                "to finish the film."
+            )
 
         if dead_ends >= 3:
             if len(steps) >= min_scenes:
