@@ -5,9 +5,12 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 import netpolicy
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _driver_lib_dir(platform: str | None = None) -> "Path | None":
@@ -275,11 +278,15 @@ def blocked_page(url: str) -> str | None:
     return None
 
 
+def _candidates(step: dict) -> list[str]:
+    """The primary selector, then each fallback: the order the recorder tries them."""
+    return [step["selector"]] + [s for s in (step.get("fallback_selectors") or []) if s]
+
+
 async def _locate(page, step: dict, quick: bool = False):
-    candidates = [step["selector"]] + [s for s in (step.get("fallback_selectors") or []) if s]
     first, later, scroll = (1200, 700, 800) if quick else (6000, 2500, 5000)
     last = None
-    for i, sel in enumerate(candidates):
+    for i, sel in enumerate(_candidates(step)):
         try:
             loc = page.locator(sel).first
             await loc.wait_for(state="visible", timeout=first if i == 0 else later)
@@ -804,8 +811,44 @@ async def capture_storage(login: dict) -> dict:
             await browser.close()
 
 
+# Preflight rows: engine.score_script, the /preflight route and check_selectors.py
+# all produce these keys, and the studio renders them as-is. Status is one of
+# found, ambiguous, missing (selector steps) or ok, failed (every other step).
+def _preflight_row(index: int, action: str, status: str, selector: str = "", count: int = 0,
+                   via: str = "", resolved: str = "") -> dict:
+    row = {"index": index, "action": action, "status": status}
+    if action in ("click", "hover", "type"):
+        row.update(selector=selector, count=count, via=via, resolved_selector=resolved)
+    return row
+
+
+async def _resolve_candidates(page, step: dict) -> tuple[int, str, str]:
+    """How many elements a selector step matches, and which candidate matched.
+
+    The recorder tries the primary selector and then each fallback, so preflight
+    has to answer the same question: a dead primary with a live fallback is a
+    step that records fine. Returns (count, matched selector, via label); an
+    invalid selector counts as no match rather than aborting the whole check.
+    """
+    for rank, candidate in enumerate(_candidates(step)):
+        try:
+            count = await page.locator(candidate).count()
+        except Exception:
+            count = 0
+        if count:
+            return count, candidate, "primary" if rank == 0 else f"fallback {rank}"
+    return 0, step["selector"], ""
+
+
 async def score_script(start_url: str, steps: list, login: dict | None = None, storage_state: dict | None = None) -> list:
-    """Replay a script without saving frames. Each selector is found, ambiguous, or missing."""
+    """Replay a script without saving frames. Each selector is found, ambiguous, or missing.
+
+    Selector steps are resolved the way the recorder resolves them — primary
+    first, then each fallback — so a step the recorder would complete with its
+    second selector is not reported as missing here. A step that matches but
+    cannot be performed (a hidden control, an overlay) is ``failed``, not
+    ``found``: the match alone does not mean the recording will work.
+    """
     if start_url:
         await netpolicy.validate_url(start_url)
     results = []
@@ -821,25 +864,26 @@ async def score_script(start_url: str, steps: list, login: dict | None = None, s
                 action = step.get("action")
                 selector = step.get("selector")
                 if action in ("click", "hover", "type") and selector:
-                    try:
-                        count = await page.locator(selector).count()
-                    except Exception:
-                        count = 0
+                    count, matched, via = await _resolve_candidates(page, step)
                     status = "missing" if count == 0 else "ambiguous" if count > 1 else "found"
-                    row = {"index": i, "action": action, "selector": selector, "status": status, "count": count}
+                    row = _preflight_row(i, action, status, selector, count,
+                                         via=via, resolved=matched if count else "")
                     results.append(row)
                     if count:
                         try:
                             await _perform(page, step, False, "fast")
                         except Exception as exc:
+                            row["status"] = "failed"
                             row["error"] = _short(exc)
                     continue
                 try:
                     await _perform(page, step, False, "fast")
-                    results.append({"index": i, "action": action, "status": "ok"})
+                    results.append(_preflight_row(i, action, "ok"))
                 except Exception as exc:
                     wall = blocked_page(page.url)
-                    results.append({"index": i, "action": action, "status": "failed", "error": wall or _short(exc)})
+                    row = _preflight_row(i, action, "failed")
+                    row["error"] = wall or _short(exc)
+                    results.append(row)
                     break
             return results
         finally:
