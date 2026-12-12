@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Reorder, useDragControls } from "framer-motion";
 import { AuthedImg } from "@/components/AuthedImg";
-import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, Copy, GripVertical, Loader2, RotateCcw, Trash2, Wand2 } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, Copy, GripVertical, Loader2, Play, RotateCcw, Trash2, Wand2 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Slider } from "@/components/ui/slider";
@@ -30,6 +30,13 @@ function ChoiceInput({ s, set }) {
   return <Input value={raw} onChange={(e) => setRaw(e.target.value)} onBlur={commit} placeholder="Admin|admin, Reports|reports" className="bg-slate-950 text-xs h-8" data-testid={`step-choices-${s.id}`} />;
 }
 
+function LabelsInput({ s, set }) {
+  const [raw, setRaw] = useState((s.label_alternatives || []).join(", "));
+  useEffect(() => { setRaw((s.label_alternatives || []).join(", ")); }, [s.label_alternatives]);
+  const commit = () => set({ label_alternatives: raw.split(",").map((x) => x.trim()).filter(Boolean) });
+  return <Input value={raw} onChange={(e) => setRaw(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && commit()} placeholder="Manage properties, Properties" className="bg-slate-950 text-xs h-9" data-testid={`step-labels-${s.id}`} />;
+}
+
 function FallbackInput({ s, set }) {
   const [raw, setRaw] = useState((s.fallback_selectors || []).join(", "));
   useEffect(() => { setRaw((s.fallback_selectors || []).join(", ")); }, [s.fallback_selectors]);
@@ -52,6 +59,11 @@ function Advanced({ s, set }) {
       {["click", "type", "hover"].includes(s.action) && (
         <div className="space-y-2"><p className={lbl}>Fallback selectors (comma separated)</p>
           <FallbackInput s={s} set={set} /></div>
+      )}
+      {["click", "hover"].includes(s.action) && (
+        <div className="space-y-2 sm:col-span-2"><p className={lbl}>Also accept these labels</p>
+          <LabelsInput s={s} set={set} />
+          <p className="text-xs text-slate-500">The same button with other words. The recorder clicks the one that is on the page.</p></div>
       )}
       {s.action === "type" && (
         <label className="flex items-center gap-2 text-sm text-slate-300"><Switch checked={!!s.sensitive} onCheckedChange={(c) => set({ sensitive: c })} data-testid={`step-sensitive-${s.id}`} /> Sensitive input (mask value)</label>
@@ -94,7 +106,7 @@ function Advanced({ s, set }) {
   );
 }
 
-export const StepCard = ({ s, i, total, thumb, failedThumb, active, locked, busy, onChange, onMove, onDelete, onDuplicate, onSelect, onRerecord, onRepair, onComment, onCaptureAfter }) => {
+export const StepCard = ({ s, i, total, thumb, failedThumb, active, locked, busy, onChange, onMove, onDelete, onDuplicate, onSelect, onRerecord, onContinue, onRepair, onComment, onCaptureAfter }) => {
   const [note, setNote] = useState("");
   const [open, setOpen] = useState(false);
   const drag = useDragControls();
@@ -147,7 +159,14 @@ export const StepCard = ({ s, i, total, thumb, failedThumb, active, locked, busy
         {s.error && (
           <div className="flex items-start gap-2 rounded-lg bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300" data-testid={`step-error-${s.id}`}>
             <AlertTriangle className="h-4 w-4 shrink-0" /><span className="flex-1 font-mono break-all">{s.error}</span>
-            {s.selector && <button type="button" onClick={() => onRepair(s.id)} disabled={busy} className="shrink-0 flex items-center gap-1 text-cyan-300 hover:text-cyan-200" data-testid={`step-repair-${s.id}`}><Wand2 className="h-3.5 w-3.5" /> Fix with AI</button>}
+            <span className="shrink-0 flex items-center gap-3">
+              {onContinue && i < total - 1 && (
+                <button type="button" onClick={() => onContinue(s.id)} disabled={busy} className="flex items-center gap-1 text-amber-300 hover:text-amber-200" data-testid={`step-continue-${s.id}`} title="Record this step and every step after it to the end">
+                  <Play className="h-3.5 w-3.5" /> Record to the end
+                </button>
+              )}
+              {s.selector && <button type="button" onClick={() => onRepair(s.id)} disabled={busy} className="flex items-center gap-1 text-cyan-300 hover:text-cyan-200" data-testid={`step-repair-${s.id}`}><Wand2 className="h-3.5 w-3.5" /> Fix with AI</button>}
+            </span>
           </div>
         )}
         <div className="flex flex-wrap items-center justify-between gap-2">

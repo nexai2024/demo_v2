@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Copy, Film, MoreHorizontal, Plus, Search, Trash2 } from "lucide-react";
+import { Copy, Film, Layers, MoreHorizontal, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 import { AppHeader } from "@/components/AppHeader";
 import { AuthedImg } from "@/components/AuthedImg";
 import { BackendHealthBanner } from "@/components/BackendHealthBanner";
 import { NewProjectDialog } from "@/components/NewProjectDialog";
+import { TemplateGallery } from "@/components/TemplateGallery";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -128,7 +129,10 @@ export default function Dashboard() {
             <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight">Your demos</h1>
             <p className="text-slate-400 mt-3 max-w-xl">Each demo moves through the same path: write the spec, let AI script it, record the live product, then share a player people can follow.</p>
           </div>
-          <NewProjectDialog trigger={newBtn} />
+          <div className="flex items-center gap-2 self-start">
+            <TemplateGallery trigger={<button className="h-10 px-3 rounded-lg border border-slate-700 hover:bg-slate-800 text-sm flex items-center gap-2" data-testid="open-template-gallery"><Layers className="h-4 w-4" /> Templates</button>} />
+            <NewProjectDialog trigger={newBtn} />
+          </div>
         </section>
         <WorkflowRail items={[
           { id: "spec", label: "Spec", detail: "Paste the story", state: "current" },
@@ -199,7 +203,10 @@ export default function Dashboard() {
             <Film className="h-10 w-10 mx-auto text-slate-600" />
             <h3 className="mt-4 text-lg font-semibold">{q ? "No matching projects" : "No demos yet"}</h3>
             <p className="text-slate-400 text-sm mt-1 mb-6">Start with the working TodoMVC example to see the full flow.</p>
-            <div className="inline-flex"><NewProjectDialog trigger={newBtn} /></div>
+            <div className="inline-flex items-center gap-2">
+              <TemplateGallery trigger={<button className="h-10 px-3 rounded-lg border border-slate-700 hover:bg-slate-800 text-sm flex items-center gap-2" data-testid="empty-template-gallery"><Layers className="h-4 w-4" /> Start from a template</button>} />
+              <NewProjectDialog trigger={newBtn} />
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" data-testid="projects-dashboard-grid">

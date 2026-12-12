@@ -13,6 +13,7 @@ const ProductPage = lazy(() => import("@/pages/ProductPage"));
 const ReviewPage = lazy(() => import("@/pages/ReviewPage"));
 const HelpPage = lazy(() => import("@/pages/HelpPage"));
 const LandingPage = lazy(() => import("@/pages/LandingPage"));
+const DemoRedirect = lazy(() => import("@/pages/DemoRedirect"));
 import { Loader2 } from "lucide-react";
 import { ActivityDock } from "@/components/ActivityDock";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -68,6 +69,7 @@ function AppRouter() {
       <Route path="/" element={guarded(<LandingPage />, "Home")} />
       <Route path="/login" element={guarded(<AuthPage />, "Sign in")} />
       <Route path="/share/:shareId" element={guarded(<SharePage />, "Shared demo")} />
+      <Route path="/demo" element={guarded(<DemoRedirect />, "Sample demo")} />
       <Route path="/p/:slug" element={guarded(<ProductPage />, "Product page")} />
       <Route path="/review/:token" element={guarded(<ReviewPage />, "Review")} />
       <Route path="/help" element={guarded(<HelpPage />, "Help")} />

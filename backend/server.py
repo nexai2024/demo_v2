@@ -134,6 +134,9 @@ class Step(BaseModel):
     url: Optional[str] = None
     selector: Optional[str] = None
     fallback_selectors: list[str] = []
+    # Other labels the same control may show ("Add first property" today,
+    # "Manage properties" after the first one exists). The engine tries each.
+    label_alternatives: list[str] = []
     resolved_selector: Optional[str] = None
     text: Optional[str] = None
     sensitive: bool = False
@@ -226,6 +229,17 @@ class UnlockIn(BaseModel):
 
 class RewriteIn(BaseModel):
     instruction: str = Field(min_length=3, max_length=300)
+
+
+class RerecordIn(BaseModel):
+    # True: keep recording after this step, to the end of the list.
+    onward: bool = False
+
+
+class TemplateIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=60)
+    target_url: str = ""
+    name: str = Field("", max_length=120)
 
 
 class EventIn(BaseModel):
@@ -564,14 +578,35 @@ def _collect_secrets(login: dict, steps: list) -> set[str]:
     return found
 
 
+def record_plan(steps: list, only_idx: Optional[int], only: Optional[set] = None,
+                onward: bool = False) -> tuple[list, Optional[set]]:
+    """Which steps a record run replays, and which ones it captures.
+
+    ``only_idx`` alone is a single-step re-record: the run replays the earlier
+    steps to reach that one, captures it and stops. ``onward`` keeps the rest of
+    the list and captures from that step to the end, so a recording that broke
+    in the middle finishes in the same pass instead of one step per run. ``only``
+    names the indexes to capture explicitly; every other step is replayed only.
+    """
+    if only_idx is not None and not onward:
+        steps = steps[: only_idx + 1]
+    if only is not None:
+        capture: Optional[set] = set(only)
+    elif only_idx is None:
+        capture = None
+    elif onward:
+        capture = set(range(only_idx, len(steps)))
+    else:
+        capture = {only_idx}
+    return steps, capture
+
+
 async def job_record(project: dict, run_id: str, only_idx: Optional[int], final: bool = True,
-                     health: bool = False, only: Optional[set] = None) -> str:
+                     health: bool = False, only: Optional[set] = None, onward: bool = False) -> str:
     pid = project["id"]
     stored = await db.projects.find_one({"id": pid}, {"_id": 0}) or {}
-    steps = list(stored.get("steps") or project.get("steps") or [])
-    if only_idx is not None:
-        steps = steps[: only_idx + 1]
-    capture = only if only is not None else (None if only_idx is None else {only_idx})
+    steps, capture = record_plan(list(stored.get("steps") or project.get("steps") or []),
+                                 only_idx, only, onward)
     login = vault.open_login(stored.get("login") or {}, pid)
     opened_steps = [{**s, "text": vault.open_step_text(s, pid)} if s.get("sensitive") else dict(s) for s in steps]
     secrets_to_scrub = _collect_secrets(login, opened_steps)
@@ -584,6 +619,7 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
     viewport = VIEWPORTS["mobile" if viewport_name == "mobile" else "desktop"]
     n = len(steps)
     pending_video: dict[str, dict] = {}
+    failed_oi: list[int] = []
     prev_done = {s["id"] for s in steps if s.get("status") == "done" and s.get("screenshot_path")}
     done_in_run = await jobs.completed_checkpoint_steps(run_id)
     if done_in_run and capture is None:
@@ -660,7 +696,10 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
         await db.projects.update_one({"id": pid, "steps.id": step["id"]}, {"$set": upd})
         await jobs.record_checkpoint(run_id, step["id"])
         if state == "failed":
+            failed_oi.append(oi)
             await run_log(run_id, f"Step {oi + 1} failed after {data.get('attempts')} attempts: {clean_err}", "error")
+            if oi + 1 < n:
+                await run_log(run_id, f"Continuing past it — steps {oi + 2}–{n} are recorded next", "warn")
         else:
             await run_log(run_id, f"Step {oi + 1}/{n} captured", "success")
 
@@ -707,6 +746,11 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
                                             login=None if storage else login, storage_state=storage,
                                             on_storage=None if storage else remember, on_phase=_phase,
                                             on_preview=on_preview)
+            if failed_oi:
+                listed = ", ".join(str(i + 1) for i in failed_oi[:6])
+                more = "" if len(failed_oi) <= 6 else f" and {len(failed_oi) - 6} more"
+                await run_log(run_id, f"Ran to the end. Failed step(s): {listed}{more}. "
+                                      "Fix them, then use Re-record from failure to the end.", "warn")
             # Upload the recorded session clips and point each captured step
             # at its (clip, start_ms, end_ms) window — the edit decision list
             # the player and exporter consume.
@@ -1001,7 +1045,8 @@ async def execute_run(run: dict) -> None:
     try:
         if action == "record":
             only = set(spec["only"]) if spec.get("only") is not None else None
-            await job_record(project, run_id, spec.get("only_idx"), health=bool(spec.get("health")), only=only)
+            await job_record(project, run_id, spec.get("only_idx"), health=bool(spec.get("health")), only=only,
+                             onward=bool(spec.get("onward")))
         elif action == "autopilot":
             await job_autopilot(project, run_id)
         elif action == "voiceover":
@@ -1096,6 +1141,42 @@ async def create_project(body: ProjectIn, user: dict = Depends(get_current_user)
          "active_run_id": None, "is_deleted": False, "created_at": now_iso(), "updated_at": now_iso()}
     await db.projects.insert_one(dict(p))
     await log_history(p, "Created project")
+    return p
+
+
+@api.get("/templates")
+async def list_templates():
+    """Built-in starter flows. Public: the gallery can be browsed before sign-in."""
+    import templates as starter
+
+    return {"templates": starter.catalog(), "categories": starter.categories()}
+
+
+@api.post("/projects/from-template")
+async def create_project_from_template(body: TemplateIn, user: dict = Depends(get_current_user)):
+    """Create a project whose timeline is already written, ready to record."""
+    import templates as starter
+
+    template = starter.get_template(body.template_id)
+    if not template:
+        raise HTTPException(404, "Unknown template")
+    target = _validate_customer_url(body.target_url, "target URL") if (body.target_url or "").strip() else ""
+    steps = normalize_steps(copy.deepcopy(template["steps"]), target)
+    if not steps:
+        raise HTTPException(500, "This template has no usable steps")
+    prefs = user.get("preferences") or {}
+    p = {"id": new_id("prj_"), "user_id": user["user_id"],
+         "name": ((body.name or "").strip() or template["name"])[:120],
+         "draft": template.get("draft") or "", "target_url": target, "steps": steps,
+         "status": "scripted", "voice": prefs.get("voice", "nova"),
+         "narration_mode": prefs.get("narration_mode", "both"),
+         "share_id": new_id(), "is_public": False, "thumbnail_path": None, "exports": [],
+         "brand": DEFAULT_BRAND, "auto_refresh": False, "health": None,
+         "share_password_hash": None, "share_expires_at": None, "active_run_id": None,
+         "is_deleted": False, "created_at": now_iso(), "updated_at": now_iso(),
+         "template_id": template["id"]}
+    await db.projects.insert_one(dict(p))
+    await log_history(p, f"Started from the “{template['name']}” template", f"{len(steps)} steps")
     return p
 
 
@@ -1439,7 +1520,8 @@ async def record(pid: str, user: dict = Depends(get_current_user)):
 
 
 @api.post("/projects/{pid}/steps/{sid}/rerecord")
-async def rerecord(pid: str, sid: str, user: dict = Depends(get_current_user)):
+async def rerecord(pid: str, sid: str, body: Optional[RerecordIn] = None,
+                   user: dict = Depends(get_current_user)):
     p = await get_project(pid, user)
     idx = next((i for i, s in enumerate(p["steps"]) if s["id"] == sid), None)
     if idx is None:
@@ -1447,10 +1529,14 @@ async def rerecord(pid: str, sid: str, user: dict = Depends(get_current_user)):
     if p["steps"][idx].get("scene_type"):
         raise HTTPException(400, "Scenes are rendered, not recorded — nothing to re-record")
     _require_browser()
-    seconds = estimate_seconds({**p, "steps": p["steps"][: idx + 1]})
+    onward = bool(body and body.onward)
+    total = len(p["steps"]) if onward else idx + 1
+    note = (f"Re-recording from step {idx + 1} to the end ({total - idx} step(s))..."
+            if onward else f"Re-recording step {idx + 1} (replaying previous steps first)...")
+    seconds = estimate_seconds(p if onward else {**p, "steps": p["steps"][: idx + 1]})
     return await jobs.enqueue_run(
-        p, "rerecord", idx + 1, f"Re-recording step {idx + 1} (replaying previous steps first)...",
-        {"action": "record", "only_idx": idx, "health": False, "only": None},
+        p, "rerecord", total, note,
+        {"action": "record", "only_idx": idx, "health": False, "only": None, "onward": onward},
         seconds=seconds, monthly_limit=await monthly_limit_for(user),
     )
 
@@ -1613,10 +1699,17 @@ async def rerecord_failed(pid: str, user: dict = Depends(get_current_user)):
     failed = sorted(i for i, s in enumerate(p["steps"]) if s.get("status") == "failed")
     if not failed:
         raise HTTPException(400, "No failed steps to re-record")
+    # Record from the first failure to the end. A failed step usually leaves the
+    # page on the wrong screen, so the steps after it need a fresh capture too.
+    first = failed[0]
+    capture = [i for i in range(first, len(p["steps"])) if not p["steps"][i].get("scene_type")]
+    if not capture:
+        raise HTTPException(400, "Only rendered scenes failed — nothing to record")
     seconds = estimate_seconds(p)
     return await jobs.enqueue_run(
-        p, "rerecord", max(failed) + 1, f"Re-recording {len(failed)} failed step(s)...",
-        {"action": "record", "only_idx": None, "health": False, "only": failed},
+        p, "rerecord", len(capture),
+        f"Re-recording from the first failure (step {first + 1}) to the end — {len(capture)} step(s)...",
+        {"action": "record", "only_idx": None, "health": False, "only": capture},
         seconds=seconds, monthly_limit=await monthly_limit_for(user),
     )
 

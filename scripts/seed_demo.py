@@ -10,7 +10,12 @@ and the printed share id resolves at ``/share/<id>`` without signing in.
 Run it through the venv, from anywhere:
 
     backend/.venv/bin/python scripts/seed_demo.py
+    backend/.venv/bin/python scripts/seed_demo.py --verify
     backend/.venv/bin/python scripts/seed_demo.py --remove
+
+``--verify`` is a read-only smoke test: it reads the demo back the way the
+share page does (row, snapshot, every screenshot) and exits non-zero if
+something is missing. It writes nothing, so it runs against any store.
 
 ``scripts/demo.sh`` calls it with ``--print-share-id`` (stdout: the id only).
 Re-seeding replaces the same project id, so it stays a single row.
@@ -34,7 +39,7 @@ sys.path.insert(0, str(BACKEND))
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 from core import db, now_iso  # noqa: E402
-from storage import put_object  # noqa: E402
+from storage import get_object, put_object  # noqa: E402
 
 PROJECT_ID = "prj_demo_tour"
 SHARE_ID = "demo-appshowcase"
@@ -418,6 +423,41 @@ async def seed() -> str:
     return SHARE_ID
 
 
+async def verify() -> list[str]:
+    """Read the demo back the way the share page does. Returns the problems found."""
+    problems: list[str] = []
+    project = await db.projects.find_one({"id": PROJECT_ID}, {"_id": 0})
+    if not project:
+        return [f"project {PROJECT_ID} is not in this database — run the seeder first"]
+    if project.get("share_id") != SHARE_ID:
+        problems.append(f"share id is {project.get('share_id')!r}, not {SHARE_ID!r}")
+    if not project.get("is_public"):
+        problems.append("is_public is off, so /share/<id> answers 404")
+    steps = project.get("steps") or []
+    if len(steps) != len(SCREENS):
+        problems.append(f"{len(steps)} steps in the project, expected {len(SCREENS)}")
+    published = (project.get("published") or {}).get("steps") or []
+    if len(published) != len(steps):
+        problems.append(f"published snapshot has {len(published)} steps, expected {len(steps)}")
+    if not project.get("thumbnail_path"):
+        problems.append("no thumbnail_path, so the dashboard card has no image")
+    for index, step in enumerate(steps, 1):
+        path = step.get("screenshot_path")
+        if not path:
+            problems.append(f"step {index} has no screenshot_path")
+            continue
+        try:
+            data, content_type = await get_object(path)
+        except Exception as exc:
+            problems.append(f"step {index} asset unreadable ({path}): {str(exc)[:120]}")
+            continue
+        if not data:
+            problems.append(f"step {index} asset is empty ({path})")
+        elif not (content_type or "").startswith("image/"):
+            problems.append(f"step {index} asset is {content_type or 'unknown'}, not an image")
+    return problems
+
+
 async def remove() -> None:
     result = await db.projects.delete_one({"id": PROJECT_ID})
     log(f"removed the demo project ({result.deleted_count} row); its uploaded images stay in storage")
@@ -425,6 +465,8 @@ async def remove() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Seed a finished AppShowcase demo project.")
+    parser.add_argument("--verify", action="store_true",
+                        help="read the demo back, print what is missing, and exit non-zero on a problem")
     parser.add_argument("--remove", action="store_true", help="delete the seeded demo project and exit")
     parser.add_argument("--print-share-id", action="store_true", help="print only the share id on stdout")
     parser.add_argument("--allow-remote", action="store_true",
@@ -433,6 +475,16 @@ def main() -> None:
 
     allow_remote = args.allow_remote or \
         (os.environ.get("ALLOW_DEMO_SEED") or "").strip().lower() in _GUARD_BYPASS
+
+    if args.verify:
+        problems = asyncio.run(verify())
+        if problems:
+            log(f"verify failed for {PROJECT_ID}:")
+            for problem in problems:
+                log(f"  - {problem}")
+            raise SystemExit(1)
+        log(f"verified — {len(SCREENS)} steps, every screenshot readable, share id {SHARE_ID}")
+        return
 
     if args.remove:
         assert_local_data_store(f"delete {PROJECT_ID}", allow_remote)

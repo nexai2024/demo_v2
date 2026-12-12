@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import json
 import os
 import sys
 import tempfile
@@ -278,9 +279,61 @@ def blocked_page(url: str) -> str | None:
     return None
 
 
+def _text_label(selector: str) -> "str | None":
+    """The label inside a ``text=`` selector, or None for another engine."""
+    raw = (selector or "").strip()
+    if not raw.startswith("text="):
+        return None
+    raw = raw[5:].strip()
+    if raw.startswith(("\"", "'")):
+        if len(raw) < 2 or raw[-1] != raw[0]:
+            return None
+        raw = raw[1:-1]
+    if not raw or raw.startswith("/") or ">>" in raw:
+        return None
+    return raw
+
+
+def _label_aliases(step: dict) -> list[str]:
+    """Every label the same control may show, primary first.
+
+    Apps relabel controls as state changes: "Add first property" becomes
+    "Manage properties" after the first item exists. ``label_alternatives``
+    lists those other labels, so the recorder clicks whichever one is on the
+    page instead of failing on the old wording.
+    """
+    labels: list[str] = []
+    primary = _text_label(step.get("selector") or "")
+    if primary:
+        labels.append(primary)
+    for raw in step.get("label_alternatives") or []:
+        alias = str(raw or "").strip()
+        alias = _text_label(alias) or alias
+        if alias and alias not in labels:
+            labels.append(alias)
+    return labels
+
+
 def _candidates(step: dict) -> list[str]:
-    """The primary selector, then each fallback: the order the recorder tries them."""
-    return [step["selector"]] + [s for s in (step.get("fallback_selectors") or []) if s]
+    """Selectors the recorder tries, in order: the step's own comes first.
+
+    A text selector is followed by each accepted label, so a control that was
+    renamed between runs is still found. Explicit ``fallback_selectors`` come
+    last, because they usually change the engine, not only the wording.
+    """
+    selector = step.get("selector") or ""
+    out: list[str] = [selector] if selector else []
+    primary = _text_label(selector)
+    for label in _label_aliases(step):
+        if label == primary:
+            continue
+        candidate = "text=" + json.dumps(label)
+        if candidate not in out:
+            out.append(candidate)
+    for fallback in step.get("fallback_selectors") or []:
+        if fallback and fallback not in out:
+            out.append(fallback)
+    return out
 
 
 async def _locate(page, step: dict, quick: bool = False):
@@ -703,7 +756,8 @@ async def run_steps(steps: list, on_progress: ProgressFn, capture_only: set | No
                         if blocked_page(page.url):
                             break
                         if "Timeout" in err and step.get("selector"):
-                            err = f"Couldn't find '{step['selector']}' (or its fallbacks) on {page.url} — try Fix with AI"
+                            err = (f"Couldn't find '{step['selector']}' (or its other labels and fallback "
+                                   f"selectors) on {page.url} — try Fix with AI")
                         await page.wait_for_timeout(700)
                 shot = pre_shot
                 if capture and shot is None:

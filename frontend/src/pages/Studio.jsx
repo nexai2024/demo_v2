@@ -249,6 +249,9 @@ export default function Studio() {
   const voiceover = () => startRun("voiceover", `/projects/${pid}/voiceover`);
   const exportAs = (fmt, preset = "standard") => startRun("export", `/projects/${pid}/export`, { format: fmt, preset });
   const rerecord = (sid) => startRun(`rerecord-${sid}`, `/projects/${pid}/steps/${sid}/rerecord`);
+  // Record this step and every step after it, so a run that broke in the
+  // middle is finished in one pass instead of one step per recording.
+  const continueFrom = (sid) => startRun(`continue-${sid}`, `/projects/${pid}/steps/${sid}/rerecord`, { onward: true });
   const cancel = () => api.post(`/runs/${run.id}/cancel`).catch((e) => toast.error(errMsg(e)));
   const rewrite = (instruction) => act("rewrite", async () => { const { data } = await api.post(`/projects/${pid}/rewrite`, { instruction }); applyServer(data, "set"); toast.success("Narration rewritten — undo with ⌘Z"); });
   const repair = (sid) => act(`repair-${sid}`, async () => { const { data } = await api.post(`/projects/${pid}/steps/${sid}/repair`, {}); applyServer(data, "set"); toast.success(data.repair_reason || "Selector repaired — undo with ⌘Z"); });
@@ -367,7 +370,7 @@ export default function Studio() {
                 </div>
               )}
               {list.some((s) => s.status === "failed") && (
-                <button onClick={rerecordFailed} disabled={running} className="mb-3 h-9 px-3 rounded-lg border border-red-500/40 text-red-200 text-sm" data-testid="rerecord-failed-button">Re-record failed steps</button>
+                <button onClick={rerecordFailed} disabled={running} className="mb-3 h-9 px-3 rounded-lg border border-red-500/40 text-red-200 text-sm" data-testid="rerecord-failed-button" title="Record from the first failed step to the end of the timeline">Re-record from failure to the end</button>
               )}
               <TimelineToolbar meta={meta} setMeta={setMeta} undo={steps.undo} redo={steps.redo} canUndo={steps.canUndo} canRedo={steps.canRedo}
                 onAdd={addStep} onAddScene={addScene} onRewrite={rewrite} rewriting={busy === "rewrite"} locked={running}
@@ -387,8 +390,8 @@ export default function Studio() {
                     <StepCard key={s.id} s={s} i={i} total={list.length} active={i === selected} locked={running}
                       thumb={s.screenshot_path ? stepAsset(pid, { ...s, screenshot_path: s.thumb_path || s.screenshot_path }, s.thumb_path ? "thumb" : "screenshot") : null}
                       failedThumb={s.health_failed_path ? stepAsset(pid, { ...s, screenshot_path: s.health_failed_path }, "screenshot") : null}
-                      busy={busy === `rerecord-${s.id}` || busy === `repair-${s.id}` || busy === "capture" || running}
-                      onChange={editStep} onMove={moveStep} onDelete={delStep} onDuplicate={dupStep} onSelect={setSelected} onRerecord={rerecord} onRepair={repair} onComment={comment} onCaptureAfter={(index) => capture(index + 1)} />
+                      busy={busy === `rerecord-${s.id}` || busy === `continue-${s.id}` || busy === `repair-${s.id}` || busy === "capture" || running}
+                      onChange={editStep} onMove={moveStep} onDelete={delStep} onDuplicate={dupStep} onSelect={setSelected} onRerecord={rerecord} onContinue={continueFrom} onRepair={repair} onComment={comment} onCaptureAfter={(index) => capture(index + 1)} />
                   ))}
                 </Reorder.Group>
               )}

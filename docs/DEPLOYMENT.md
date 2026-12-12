@@ -52,6 +52,11 @@ browser. Nothing is recorded and no sign-in is needed: the seeder draws its own
 screenshots with Pillow, uploads them through the normal storage layer (S3/R2,
 or the local fallback), and writes the `published` snapshot the share page reads.
 
+- `backend/.venv/bin/python scripts/seed_demo.py --verify` reads the demo back
+  (row, published snapshot, every screenshot) and exits non-zero if a part is
+  missing. It writes nothing, so it is safe on any store.
+- `/demo` in the running app forwards to the seeded tour, so a visitor can watch
+  it without an account.
 - `NO_OPEN=1 ./scripts/demo.sh` boots without launching a browser.
 - `./scripts/demo.sh --reseed` replaces the demo project without starting the stack.
 - `backend/.venv/bin/python scripts/seed_demo.py --remove` deletes it; the uploaded

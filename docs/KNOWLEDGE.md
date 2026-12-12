@@ -83,6 +83,7 @@ Capture reads at most 40 elements into the studio. The browser scan stops at 90 
 | Import | Draft | `import-playwright-button` | [Playwright](#import-playwright) |
 | Live browser | Studio preview | `live-start-button` | [Live browser](#live-browser) |
 | Record demo | Timeline | `record-demo-button` | [Record](#record-demo) |
+| Templates | Dashboard | `open-template-gallery` | [Templates](#templates) |
 | Re-record failed steps | Timeline | `rerecord-failed-button` | [Failed steps](#rerecord-failed) |
 | Timing & selectors | Step card | `step-advanced-toggle-<step id>` | [Step authoring](#step-authoring) |
 | Add blur, Add arrow, Add zoom | Step card | `step-blur-<id>`, `step-arrow-<id>`, `step-zoom-<id>` | [Marks](#annotations) |
@@ -217,7 +218,7 @@ The step is added in the browser’s timeline state and saved with the normal au
 
 Re-record all resets step status and records every step. **Re-record** on one card replays earlier steps only to reach that card, then captures it.
 
-A page whose URL is a Google `/sorry` page, a Cloudflare challenge, or a CAPTCHA URL stops the whole run. Ordinary login pages do not. Do not add stealth, a CAPTCHA solver, or a proxy to get past those pages. Point the script at the product.
+A step that fails does not stop the run: the recorder logs the error, records the remaining steps to the end, and marks the project `partial`. A page whose URL is a Google `/sorry` page, a Cloudflare challenge, or a CAPTCHA URL is the one exception — that stops the whole run. Ordinary login pages do not. Do not add stealth, a CAPTCHA solver, or a proxy to get past those pages. Point the script at the product.
 
 ### Developer notes {#record-demo-dev}
 
@@ -227,7 +228,9 @@ A page whose URL is a Google `/sorry` page, a Cloudflare challenge, or a CAPTCHA
 
 ## Failed steps {#rerecord-failed}
 
-**Re-record failed steps** appears on the Timeline when any step status is failed. It records those indexes again and replays the earlier steps so the page is in the right state. It uses one recording from the monthly limit.
+**Re-record from failure to the end** appears on the Timeline when any step status is failed. It starts at the first failed step and records every step after it to the last one, replaying the earlier steps so the page is in the right state. Steps after a failure get a fresh frame because a failed step usually leaves the page on the wrong screen. It uses one recording from the monthly limit.
+
+A failed step also shows **Record to the end** in its error box. It starts at that step and captures every step after it. Use it when you fixed a selector and want the rest of the tour re-recorded in the same pass.
 
 **Fix with AI** on a failed step asks the model for a better selector, using the error text. It does not spend a recording. Re-record the step after you accept the selector.
 
@@ -248,7 +251,30 @@ A page whose URL is a Google `/sorry` page, a Cloudflare challenge, or a CAPTCHA
 | `wait` | Waits |
 | `assert` | Fails the step unless the page HTML contains the text, case-insensitive |
 
+**Also accept these labels** on a click or hover step lists the other words the same control can show. Apps relabel buttons as state changes: “Add first property” is the empty state, and “Manage properties” is the same button after the first item exists. The recorder tries the step’s own label first, then each accepted label, then the fallback selectors. It records the selector that worked on the step, and the card shows it under **Timing & selectors**.
+
 **Chapter** groups the step in the player list. The same chapter name on several steps reads as one chapter.
+
+## Templates {#templates}
+
+**Templates** on the dashboard opens the gallery of starter flows. A template copies a written flow into a new demo: steps, captions, voiceover lines, and the labels each control may show. It does not use a recording from the monthly limit.
+
+| Template | Flow |
+| --- | --- |
+| First-run product tour | Dashboard, first item, settings |
+| Sign-up and first login | Hero, form, signed-in screen |
+| Upgrade to a paid plan | Billing, plan picker, payment form |
+| Admin setup | Settings, members, invite |
+| Create the first item | Empty state, save, renamed button |
+| Invite a teammate | Team page, invite, pending row |
+| Branding settings | Settings, accent, watermark |
+| What's new announcement | Open, scroll, hover, benefit |
+
+Template selectors are guesses from common labels. After the demo exists, use **Capture next** to list the controls on each page, fix any step that does not match, then record. The steps that fail most often are the ones whose wording changes with state; put both labels in **Also accept these labels**.
+
+### Developer notes {#templates-dev}
+
+The catalog is `backend/templates.py`. `GET /api/templates` returns the gallery rows. `POST /api/projects/from-template` copies a template into a new project through `normalize_steps`, so every step gets a fresh id and the go-to step gets the target URL.
 
 ## Marks {#annotations}
 
