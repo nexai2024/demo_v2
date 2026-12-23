@@ -8,6 +8,7 @@ const STYLES = {
   pending: "bg-slate-800 text-slate-400 border-slate-700",
   running: "bg-cyan-500/10 text-cyan-300 border-cyan-500/30",
   done: "bg-emerald-500/10 text-emerald-300 border-emerald-500/30",
+  skipped: "bg-slate-500/10 text-slate-300 border-slate-500/30",
 };
 
 export const StatusBadge = ({ status, testId }) => (

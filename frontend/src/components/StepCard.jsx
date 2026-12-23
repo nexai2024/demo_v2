@@ -8,6 +8,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { StatusBadge } from "@/components/StatusBadge";
+import { elementOptions } from "@/lib/elements";
 
 const ACTIONS = ["goto", "click", "type", "hover", "scroll", "press", "wait", "assert"];
 const VOICES = ["", "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
@@ -44,7 +45,23 @@ function FallbackInput({ s, set }) {
   return <Input value={raw} onChange={(e) => setRaw(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && commit()} className="bg-slate-950 font-mono text-xs h-9" data-testid={`step-fallbacks-${s.id}`} />;
 }
 
-function Advanced({ s, set }) {
+function ControlPicker({ s, set, elements, field, testId }) {
+  const options = elementOptions(elements);
+  if (!options.length) {
+    return <p className="text-xs text-slate-500" data-testid={`${testId}-empty`}>Run Capture next on a step, then pick a control here instead of typing a selector.</p>;
+  }
+  const current = s[field] || "";
+  return (
+    <Select value={options.some((o) => o.selector === current) ? current : ""} onValueChange={(v) => v && set({ [field]: v })}>
+      <SelectTrigger className="bg-slate-950 h-9 font-mono text-xs" data-testid={testId}><SelectValue placeholder="Pick a captured control" /></SelectTrigger>
+      <SelectContent>
+        {options.map((o) => <SelectItem key={o.selector} value={o.selector}>{o.label}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  );
+}
+
+function Advanced({ s, set, elements }) {
   return (
     <div className="grid sm:grid-cols-2 gap-4 pt-4 border-t border-slate-800">
       <div className="space-y-2"><p className={lbl}>Hold this scene · {(s.duration_ms / 1000).toFixed(1)}s</p>
@@ -65,6 +82,43 @@ function Advanced({ s, set }) {
           <LabelsInput s={s} set={set} />
           <p className="text-xs text-slate-500">The same button with other words. The recorder clicks the one that is on the page.</p></div>
       )}
+      <div className="space-y-2 sm:col-span-2 rounded-lg border border-slate-800 p-3">
+        <p className={lbl}>Optional step and if/else</p>
+        <label className="flex items-center gap-2 text-sm text-slate-300">
+          <Switch checked={!!s.optional} onCheckedChange={(c) => set({ optional: c })} data-testid={`step-optional-${s.id}`} /> Skip this step when its control is not on the page
+        </label>
+        <div className="grid sm:grid-cols-2 gap-2 pt-2">
+          <div className="space-y-1"><p className={lbl}>Run this step only when this control is on the page</p>
+            <ControlPicker s={s} set={set} elements={elements} field="condition_selector" testId={`step-condition-pick-${s.id}`} />
+            <Input value={s.condition_selector || ""} onChange={(e) => set({ condition_selector: e.target.value || null })} placeholder='text="Skip tour"' className="bg-slate-950 font-mono text-xs h-9" data-testid={`step-condition-${s.id}`} /></div>
+          <div className="space-y-1"><p className={lbl}>When it is not there</p>
+            <Select value={s.else_action || "skip"} onValueChange={(v) => set({ else_action: v === "skip" ? "" : v })}>
+              <SelectTrigger className="bg-slate-950 h-9 font-mono text-xs" data-testid={`step-else-action-${s.id}`}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="skip">Skip the step</SelectItem>
+                {ACTIONS.map((a) => <SelectItem key={a} value={a}>{a}</SelectItem>)}
+              </SelectContent>
+            </Select></div>
+          {["click", "hover", "type"].includes(s.else_action) && (
+            <div className="space-y-1"><p className={lbl}>Else selector</p>
+              <ControlPicker s={s} set={set} elements={elements} field="else_selector" testId={`step-else-selector-pick-${s.id}`} />
+              <Input value={s.else_selector || ""} onChange={(e) => set({ else_selector: e.target.value || null })} placeholder='text="Manage properties"' className="bg-slate-950 font-mono text-xs h-9" data-testid={`step-else-selector-${s.id}`} /></div>
+          )}
+          {["type", "press", "assert"].includes(s.else_action) && (
+            <div className="space-y-1"><p className={lbl}>Else text</p>
+              <Input value={s.else_text || ""} onChange={(e) => set({ else_text: e.target.value || null })} className="bg-slate-950 font-mono text-xs h-9" data-testid={`step-else-text-${s.id}`} /></div>
+          )}
+          {s.else_action === "goto" && (
+            <div className="space-y-1"><p className={lbl}>Else URL</p>
+              <Input value={s.else_url || ""} onChange={(e) => set({ else_url: e.target.value || null })} placeholder="https://…" className="bg-slate-950 font-mono text-xs h-9" data-testid={`step-else-url-${s.id}`} /></div>
+          )}
+        </div>
+        {s.branch_taken && (
+          <p className="text-xs text-slate-400" data-testid={`step-branch-taken-${s.id}`}>
+            Last run: {s.branch_taken === "then" ? "condition met, this step ran" : s.branch_taken === "else" ? "condition not met, the else action ran" : "condition not met, step skipped"}
+          </p>
+        )}
+      </div>
       {s.action === "type" && (
         <label className="flex items-center gap-2 text-sm text-slate-300"><Switch checked={!!s.sensitive} onCheckedChange={(c) => set({ sensitive: c })} data-testid={`step-sensitive-${s.id}`} /> Sensitive input (mask value)</label>
       )}
@@ -106,7 +160,7 @@ function Advanced({ s, set }) {
   );
 }
 
-export const StepCard = ({ s, i, total, thumb, failedThumb, active, locked, busy, onChange, onMove, onDelete, onDuplicate, onSelect, onRerecord, onContinue, onRepair, onComment, onCaptureAfter }) => {
+export const StepCard = ({ s, i, total, thumb, failedThumb, active, locked, busy, elements, onChange, onMove, onDelete, onDuplicate, onSelect, onRerecord, onContinue, onRepair, onComment, onCaptureAfter }) => {
   const [note, setNote] = useState("");
   const [open, setOpen] = useState(false);
   const drag = useDragControls();
@@ -189,7 +243,7 @@ export const StepCard = ({ s, i, total, thumb, failedThumb, active, locked, busy
           <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Comment for review" className="bg-slate-950 h-8 text-xs" data-testid={`step-comment-input-${s.id}`} />
           <button className="h-8 px-2 rounded-md border border-slate-700 text-xs" data-testid={`step-comment-save-${s.id}`}>Note</button>
         </form>
-        {open && <Advanced s={s} set={set} />}
+        {open && <Advanced s={s} set={set} elements={elements} />}
       </fieldset>
     </Reorder.Item>
   );

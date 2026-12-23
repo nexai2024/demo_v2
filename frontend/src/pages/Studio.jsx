@@ -22,6 +22,7 @@ import { api, API, errMsg, stepAsset } from "@/lib/api";
 import { useOnline, useRun, useUndoable } from "@/hooks/useStudio";
 import { WorkflowRail } from "@/components/WorkflowRail";
 import { recordActivity } from "@/lib/activity";
+import { elementSelector } from "@/lib/elements";
 
 const pickMeta = (p) => ({
   name: p.name, draft: p.draft, target_url: p.target_url, voice: p.voice, narration_mode: p.narration_mode, brand: p.brand || {},
@@ -69,6 +70,7 @@ export default function Studio() {
     const m = pickMeta(p);
     setProject(p);
     setMetaState(m);
+    if (Array.isArray(p.captured_elements)) setElements(p.captured_elements);
     steps[mode](p.steps);
     savedRef.current = JSON.stringify({ meta: m, steps: p.steps });
     setSaveState("saved");
@@ -234,7 +236,7 @@ export default function Studio() {
   };
   useEffect(() => () => { api.post(`/projects/${pid}/live/stop`).catch(() => {}); }, [pid]);
   const pickElement = (el) => {
-    const selector = el.testid ? `[data-testid=${el.testid}]` : el.id ? `#${el.id}` : el.text ? `text=${JSON.stringify(el.text.slice(0, 60))}` : el.aria ? `[aria-label=${JSON.stringify(el.aria)}]` : el.tag;
+    const selector = elementSelector(el);
     const step = { ...newStep(), action: el.tag === "input" || el.tag === "textarea" ? "type" : "click", selector, text: el.tag === "input" || el.tag === "textarea" ? "" : null, caption: (el.text || el.aria || "Click").slice(0, 90) };
     steps.set((arr) => [...arr, step]);
     toast.success("Step added. Use Capture next on it to list the page that step opens.");
@@ -391,6 +393,7 @@ export default function Studio() {
                       thumb={s.screenshot_path ? stepAsset(pid, { ...s, screenshot_path: s.thumb_path || s.screenshot_path }, s.thumb_path ? "thumb" : "screenshot") : null}
                       failedThumb={s.health_failed_path ? stepAsset(pid, { ...s, screenshot_path: s.health_failed_path }, "screenshot") : null}
                       busy={busy === `rerecord-${s.id}` || busy === `continue-${s.id}` || busy === `repair-${s.id}` || busy === "capture" || running}
+                      elements={elements}
                       onChange={editStep} onMove={moveStep} onDelete={delStep} onDuplicate={dupStep} onSelect={setSelected} onRerecord={rerecord} onContinue={continueFrom} onRepair={repair} onComment={comment} onCaptureAfter={(index) => capture(index + 1)} />
                   ))}
                 </Reorder.Group>

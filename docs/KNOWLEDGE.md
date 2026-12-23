@@ -253,6 +253,12 @@ A failed step also shows **Record to the end** in its error box. It starts at th
 
 **Also accept these labels** on a click or hover step lists the other words the same control can show. Apps relabel buttons as state changes: “Add first property” is the empty state, and “Manage properties” is the same button after the first item exists. The recorder tries the step’s own label first, then each accepted label, then the fallback selectors. It records the selector that worked on the step, and the card shows it under **Timing & selectors**.
 
+**Skip this step when its control is not on the page**, the switch under **Timing & selectors**, makes a step optional. When Record cannot find the control, it marks the step `skipped` and goes on with the next step. A skipped step does not make the project `partial`. The step keeps its old frame, if it had one, and no video clip is taken for it.
+
+**Run this step only when this control is on the page** makes a step conditional. Record checks that control before the step. If it is on the page, the step runs as written. If it is not, Record runs the **When it is not there** action instead: another click, type, hover, scroll, press, wait, go-to, or assert. With no else action, Record skips the step. The card then shows what the last run did: condition met, else action ran, or step skipped. The condition also takes a regular expression, for example `text=/Add first|Manage properties/i`, so one condition can accept two labels.
+
+**Pick a captured control** is the drop-down above the condition field. Press **Capture next** on a step first. The controls on that page fill the list, and choosing one writes its selector into the condition. The same list is on **Else selector**. Capture next saves the list on the project, so it is still there after a reload. The typed field stays for conditions the page list cannot give, such as a regular expression.
+
 **Chapter** groups the step in the player list. The same chapter name on several steps reads as one chapter.
 
 ## Templates {#templates}
@@ -275,6 +281,19 @@ Template selectors are guesses from common labels. After the demo exists, use **
 ### Developer notes {#templates-dev}
 
 The catalog is `backend/templates.py`. `GET /api/templates` returns the gallery rows. `POST /api/projects/from-template` copies a template into a new project through `normalize_steps`, so every step gets a fresh id and the go-to step gets the target URL.
+
+## Merge demos {#merge-demos}
+
+**Merge demos** on the dashboard joins separately recorded demos into one. Example: record the login flow, the dashboard review, and the new account creation as three demos. Then pick them in that order and press **Merge**. The new demo has every step in the picked order and starts an MP4 render. The three original demos stay as they are.
+
+- The number next to a demo is its play order. Uncheck and check a demo again to move it to the end.
+- Steps keep their frames, voiceover, captions, and recorded video clips. A clip from a later demo still plays on its own step.
+- Brand, voice, narration mode, viewport, and export preset come from the first demo you pick.
+- A merged demo is a normal demo. You can reorder steps, re-record one step, or edit captions before you export again.
+
+### Developer notes {#merge-demos-dev}
+
+`POST /api/projects/merge` with `{ "project_ids": [..], "name": "" }`. `product.merge_projects` joins the steps in order, gives each step a new id, and moves each `video.clip` index past the clips of the demos before it. Sensitive text is opened from the source project and sealed again for the new project. When any merged step has a frame or a scene, the route queues an `export` run for MP4. Response: `{ "project": ..., "run": ... }`.
 
 ## Marks {#annotations}
 

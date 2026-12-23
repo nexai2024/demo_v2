@@ -1,5 +1,8 @@
 """Helpers for the studio features that sit on top of record, edit, and share."""
+import copy
+import json
 import re
+import secrets
 from urllib.parse import urlparse, urlunparse
 
 PRESETS = {
@@ -47,6 +50,54 @@ def rewrite_url(url: str | None, project: dict) -> str | None:
     if parsed.netloc != src.netloc:
         return url
     return urlunparse((dest.scheme or parsed.scheme, dest.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+
+
+def element_selector(el: dict) -> str:
+    """Recorder selector for one control returned by Capture next.
+
+    Same order as the studio picker: test id, id, visible text, aria label,
+    then the bare tag. The condition pick-list uses this so the user picks a
+    control instead of typing its selector.
+    """
+    if not isinstance(el, dict):
+        return ""
+    testid = str(el.get("testid") or "").strip()
+    if testid:
+        return f"[data-testid={json.dumps(testid)}]"
+    ident = str(el.get("id") or "").strip()
+    if ident:
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", ident):
+            return f"#{ident}"
+        return f"[id={json.dumps(ident)}]"
+    text = str(el.get("text") or "").strip()[:60]
+    if text:
+        return f"text={json.dumps(text)}"
+    aria = str(el.get("aria") or "").strip()
+    if aria:
+        return f"[aria-label={json.dumps(aria)}]"
+    return str(el.get("tag") or "").strip()
+
+
+def merge_projects(projects: list) -> tuple[list, list]:
+    """Join several demos into one timeline: steps in order, clips re-indexed.
+
+    Each source project keeps its own ``video_clips`` list. The merged project
+    holds every clip, so each step's ``video.clip`` index moves by the number
+    of clips before it. Steps get new ids because ids are unique per project.
+    """
+    steps: list[dict] = []
+    clips: list[str] = []
+    for project in projects or []:
+        offset = len(clips)
+        clips.extend(project.get("video_clips") or [])
+        for step in project.get("steps") or []:
+            item = copy.deepcopy(step)
+            item["id"] = f"st_{secrets.token_hex(6)}"
+            video = item.get("video")
+            if isinstance(video, dict) and isinstance(video.get("clip"), int):
+                item["video"] = {**video, "clip": video["clip"] + offset}
+            steps.append(item)
+    return steps, clips
 
 
 def prepare_step(step: dict, project: dict) -> dict:

@@ -47,8 +47,8 @@ import clerk_service
 import compositor
 import jobs
 import netpolicy
-from product import (VIEWPORTS, apply_track, environment_base, estimate_seconds, parse_playwright, prepare_step,
-                     public_view, publish_diff, speak, substitute, transcript)
+from product import (VIEWPORTS, apply_track, element_selector, environment_base, estimate_seconds, merge_projects,
+                     parse_playwright, prepare_step, public_view, publish_diff, speak, substitute, transcript)
 from storage import (
     APP_NAME,
     StorageError,
@@ -138,6 +138,19 @@ class Step(BaseModel):
     # "Manage properties" after the first one exists). The engine tries each.
     label_alternatives: list[str] = []
     resolved_selector: Optional[str] = None
+    # Optional step: when the control is not on the page, skip the step
+    # instead of failing the run.
+    optional: bool = False
+    # Conditional step: test condition_selector on the page first. Found -> run
+    # this step. Not found -> run the else_* action, or skip the step when no
+    # else action is set. branch_taken holds what the last run did: then, else,
+    # skip, or empty when the step has no condition.
+    condition_selector: Optional[str] = None
+    else_action: Literal["", "goto", "click", "type", "hover", "scroll", "press", "wait", "assert"] = ""
+    else_selector: Optional[str] = None
+    else_text: Optional[str] = None
+    else_url: Optional[str] = None
+    branch_taken: str = ""
     text: Optional[str] = None
     sensitive: bool = False
     amount: int = 600
@@ -186,6 +199,7 @@ class Step(BaseModel):
 
 SERVER_FIELDS = ("screenshot_path", "thumb_path", "audio_path", "audio_text", "audio_voice", "audio_duration_ms",
                  "hotspot", "status", "error", "attempts", "page_url", "resolved_selector", "regression",
+                 "branch_taken",
                  "health_failed_path", "screenshot_mobile_path", "motion_paths", "visual_delta", "visual_change",
                  "audio_spoken", "audio_path_alt", "audio_text_alt", "audio_spoken_alt", "audio_duration_alt",
                  "video", "words")
@@ -239,6 +253,11 @@ class RerecordIn(BaseModel):
 class TemplateIn(BaseModel):
     template_id: str = Field(min_length=1, max_length=60)
     target_url: str = ""
+    name: str = Field("", max_length=120)
+
+
+class MergeIn(BaseModel):
+    project_ids: list[str] = Field(min_length=2, max_length=12)
     name: str = Field("", max_length=120)
 
 
@@ -647,6 +666,7 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
             pending_video[step["id"]] = data["video"]
         upd = {"steps.$.status": state, "steps.$.error": clean_err, "steps.$.attempts": data.get("attempts", 1),
                "steps.$.page_url": data.get("url"), "steps.$.resolved_selector": data.get("resolved_selector"),
+               "steps.$.branch_taken": data.get("branch_taken") or "",
                "steps.$.regression": state == "failed" and step["id"] in prev_done}
         keep_old = health and state == "failed" and step["id"] in prev_done
         visual_shift = False
@@ -700,6 +720,8 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
             await run_log(run_id, f"Step {oi + 1} failed after {data.get('attempts')} attempts: {clean_err}", "error")
             if oi + 1 < n:
                 await run_log(run_id, f"Continuing past it — steps {oi + 2}–{n} are recorded next", "warn")
+        elif state == "skipped":
+            await run_log(run_id, f"Step {oi + 1}/{n} skipped: its control or condition is not on the page", "warn")
         else:
             await run_log(run_id, f"Step {oi + 1}/{n} captured", "success")
 
@@ -797,6 +819,7 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
                 await db.projects.update_one({"id": pid, "steps.id": sid}, {"$set": {"steps.$.screenshot_mobile_path": path}})
         fresh = await db.projects.find_one({"id": pid}, {"_id": 0})
         failed = [s for s in fresh["steps"] if s["status"] == "failed"]
+        skipped = [s for s in fresh["steps"] if s["status"] == "skipped"]
         status = "partial" if failed else "ready"
         broken = [{"index": i, "id": s["id"], "caption": s.get("caption", ""), "error": s.get("error")}
                   for i, s in enumerate(fresh["steps"]) if s.get("regression")]
@@ -809,7 +832,8 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
                                 "total": len(fresh["steps"])}
         await touch(pid, fields)
         label = "Weekly health check" if health else ("Re-recorded step" if only_idx is not None else "Recorded demo")
-        await log_history(fresh, label, f"{len(fresh['steps']) - len(failed)}/{len(fresh['steps'])} steps captured"
+        await log_history(fresh, label, f"{len(fresh['steps']) - len(failed) - len(skipped)}/{len(fresh['steps'])} steps captured"
+                          + (f", {len(skipped)} skipped" if skipped else "")
                           + (f", {len(broken)} broke after a UI change" if broken else ""), snapshot=True)
         if broken or shifted:
             parts = []
@@ -819,7 +843,12 @@ async def job_record(project: dict, run_id: str, only_idx: Optional[int], final:
                 parts.append(f"{len(shifted)} step(s) look different")
             msg = ("Health check kept the previous frames — " if health else "Recording complete — ") + " and ".join(parts)
         else:
-            msg = f"Recording complete with {len(failed)} failed step(s)" if failed else "Recording complete"
+            if failed:
+                msg = f"Recording complete with {len(failed)} failed step(s)"
+            elif skipped:
+                msg = f"Recording complete — {len(skipped)} step(s) skipped (not on the page)"
+            else:
+                msg = "Recording complete"
         if final:
             await finish_run(run_id, pid, "completed", msg)
         else:
@@ -1178,6 +1207,73 @@ async def create_project_from_template(body: TemplateIn, user: dict = Depends(ge
     await db.projects.insert_one(dict(p))
     await log_history(p, f"Started from the “{template['name']}” template", f"{len(steps)} steps")
     return p
+
+
+@api.post("/projects/merge")
+async def merge_demos(body: MergeIn, user: dict = Depends(get_current_user)):
+    """Join separately recorded demos into one timeline and one video.
+
+    Each demo keeps its own steps and clips. The new project holds them in the
+    order given, so a login flow, a dashboard review, and a sign-up flow
+    recorded apart play as one tour. When the steps already have frames, an
+    MP4 export starts in the background.
+    """
+    ids = [pid for i, pid in enumerate(body.project_ids) if pid and pid not in body.project_ids[:i]]
+    if len(ids) < 2:
+        raise HTTPException(400, "Pick at least two demos to merge")
+    docs = []
+    for pid in ids:
+        await get_project(pid, user)
+        doc = await db.projects.find_one({"id": pid}, {"_id": 0})
+        if not doc:
+            raise HTTPException(404, "Project not found")
+        if not (doc.get("steps") or []):
+            raise HTTPException(400, f"“{doc.get('name') or pid}” has no steps to merge")
+        docs.append(doc)
+    prepared = []
+    for doc in docs:
+        steps = []
+        for step in doc.get("steps") or []:
+            item = dict(step)
+            if item.get("sensitive") and item.get("text"):
+                item["text"] = vault.open_step_text(item, doc["id"])
+            steps.append(item)
+        prepared.append({**doc, "steps": steps})
+    steps, clips = merge_projects(prepared)
+    new_pid = new_id("prj_")
+    steps = vault.seal_steps(steps, new_pid)
+    first = docs[0]
+    recorded = any(s.get("screenshot_path") or s.get("scene_type") for s in steps)
+    p = {
+        "id": new_pid, "user_id": user["user_id"],
+        "name": ((body.name or "").strip() or "Merged demo")[:120],
+        "draft": "\n\n".join(d.get("name") or d["id"] for d in docs),
+        "target_url": first.get("target_url") or "",
+        "steps": steps, "video_clips": clips,
+        "status": "ready" if recorded else "scripted",
+        "voice": first.get("voice") or "nova",
+        "narration_mode": first.get("narration_mode") or "both",
+        "share_id": new_id(), "is_public": False,
+        "thumbnail_path": first.get("thumbnail_path") or next(
+            (s.get("thumb_path") or s.get("screenshot_path") for s in steps if s.get("screenshot_path")), None),
+        "exports": [], "brand": copy.deepcopy(first.get("brand") or DEFAULT_BRAND),
+        "cta": copy.deepcopy(first.get("cta") or {}),
+        "export_preset": first.get("export_preset") or "standard",
+        "viewport": first.get("viewport") or "desktop",
+        "auto_refresh": False, "health": None, "share_password_hash": None, "share_expires_at": None,
+        "active_run_id": None, "is_deleted": False, "created_at": now_iso(), "updated_at": now_iso(),
+        "merged_from": ids,
+    }
+    await db.projects.insert_one(dict(p))
+    await log_history(p, "Merged demos", " + ".join(d.get("name") or d["id"] for d in docs), snapshot=True)
+    run = None
+    if recorded:
+        try:
+            run = await jobs.enqueue_run(p, "export", 3, "Rendering the merged MP4...",
+                                         {"action": "export", "format": "mp4", "preset": p["export_preset"]})
+        except HTTPException as exc:
+            logger.warning("merge export not queued: %s", exc.detail)
+    return {"project": await get_project(new_pid, user), "run": run}
 
 
 @api.get("/projects/{pid}")
@@ -1810,7 +1906,9 @@ async def capture(pid: str, body: CaptureIn, user: dict = Depends(get_current_us
                                            storage_state=login.get("storage_state"))
     except Exception as exc:
         raise HTTPException(424, f"Could not open the page: {str(exc)[:180]}")
-    return {"url": found["url"], "elements": found["elements"][:40], "after": body.after}
+    elements = [{**el, "selector": element_selector(el)} for el in found["elements"][:40]]
+    await touch(pid, {"captured_elements": elements})
+    return {"url": found["url"], "elements": elements, "after": body.after}
 
 
 def _live_ready() -> None:
