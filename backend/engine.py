@@ -252,7 +252,7 @@ async def launch_browser(playwright):
 def describe(step: dict) -> str:
     a = step.get("action")
     sel = step.get("selector") or ""
-    return {
+    base = {
         "goto": f"Navigating to {step.get('url')}",
         "click": f"Clicking {sel}",
         "type": f"Typing into {sel}",
@@ -261,6 +261,11 @@ def describe(step: dict) -> str:
         "press": f"Pressing {step.get('text') or 'Enter'}",
         "wait": f"Waiting {step.get('wait_ms', 800)}ms",
     }.get(a, a)
+    cond = step.get("condition_selector") or ""
+    if not cond:
+        return base
+    alt = f"else {step['else_action']}" if step.get("else_action") else "else skip"
+    return f"If {cond} is on the page: {base}, {alt}"
 
 
 def _short(exc: Exception) -> str:
@@ -336,6 +341,10 @@ def _candidates(step: dict) -> list[str]:
     return out
 
 
+class ControlNotFound(RuntimeError):
+    """The control, its other labels, and its fallbacks were not on the page."""
+
+
 async def _locate(page, step: dict, quick: bool = False):
     first, later, scroll = (1200, 700, 800) if quick else (6000, 2500, 5000)
     last = None
@@ -348,7 +357,30 @@ async def _locate(page, step: dict, quick: bool = False):
             return loc, await loc.bounding_box()
         except Exception as exc:
             last = exc
-    raise last
+    raise ControlNotFound(_short(last) if last is not None else "No selector to try")
+
+
+CONDITION_TIMEOUT_MS = 1200
+
+
+async def condition_met(page, step: dict, timeout: int = CONDITION_TIMEOUT_MS) -> bool:
+    """True when the control in ``condition_selector`` is visible on the page.
+
+    The test runs before the step itself. Found: the step runs as written.
+    Not found: the step's else action runs, or the step is skipped when it has
+    no else action. Any Playwright selector works, including a regex
+    ``text=/Add first|Manage properties/i`` for two possible labels.
+    """
+    selector = (step.get("condition_selector") or "").strip()
+    if not selector:
+        return True
+    for candidate in _candidates({"selector": selector}):
+        try:
+            await page.locator(candidate).first.wait_for(state="visible", timeout=timeout)
+            return True
+        except Exception:
+            continue
+    return False
 
 
 async def glide_scroll(page, amount: int, capture: bool = False, on_frame=None) -> list:
@@ -384,6 +416,29 @@ async def _perform(page, step: dict, capture: bool, pace: str = "show"):
     a = step["action"]
     box, pre_shot = None, None
     step["resolved_selector"] = None
+    step.pop("branch_taken", None)
+    if step.get("condition_selector"):
+        if await condition_met(page, step):
+            step["branch_taken"] = "then"
+        elif not step.get("else_action"):
+            step["branch_taken"] = "skip"
+            return None, None
+        else:
+            step["branch_taken"] = "else"
+            alt = {**step, "action": step["else_action"], "selector": step.get("else_selector") or None,
+                   "text": step.get("else_text"), "url": step.get("else_url") or None, "optional": False}
+            alt.pop("condition_selector", None)
+            alt.pop("label_alternatives", None)
+            alt.pop("fallback_selectors", None)
+            if alt["action"] in ("click", "hover", "type") and not alt["selector"]:
+                raise ValueError("Else action needs a selector")
+            box, pre_shot = await _perform(page, alt, capture, pace)
+            step["resolved_selector"] = alt.get("resolved_selector")
+            if alt.get("_action_at") is not None:
+                step["_action_at"] = alt["_action_at"]
+            if alt.get("_motion"):
+                step["_motion"] = alt["_motion"]
+            return box, pre_shot
     if a == "goto":
         await netpolicy.validate_url(step["url"])
         await page.goto(step["url"], wait_until="domcontentloaded", timeout=30000)
@@ -676,6 +731,20 @@ ProgressFn = Callable[[int, dict, str, dict], Awaitable[None]]
 PreviewFn = Callable[[bytes, str], Awaitable[None]]
 
 
+def settle_state(err: str | None, step: dict, missing: bool = False) -> tuple[str, str | None]:
+    """What one step's attempt means: done, skipped, or failed.
+
+    A step whose condition was not met takes the skip path: ``skipped``, with
+    no error. So does an ``optional`` step whose control is not on the page.
+    Every other error stays a failure.
+    """
+    if err is None:
+        return ("skipped" if step.get("branch_taken") == "skip" else "done"), None
+    if missing and step.get("optional"):
+        return "skipped", None
+    return "failed", err
+
+
 async def run_steps(steps: list, on_progress: ProgressFn, capture_only: set | None = None, retries: int = 1,
                     viewport: dict | None = None, login: dict | None = None, storage_state: dict | None = None,
                     on_storage=None, record_video: bool = True, on_phase=None, on_preview: PreviewFn | None = None):
@@ -745,22 +814,25 @@ async def run_steps(steps: list, on_progress: ProgressFn, capture_only: set | No
                 capture = capture_only is None or i in capture_only
                 await on_progress(i, step, "running", {})
                 v_start = recorder.now_ms()
-                err, box, pre_shot, attempts = None, None, None, 0
+                err, box, pre_shot, attempts, missing = None, None, None, 0, False
                 for attempts in range(1, retries + 2):
                     try:
                         box, pre_shot = await _perform(page, step, capture, "show" if capture else "fast")
                         err = None
                         break
                     except Exception as exc:
+                        missing = isinstance(exc, ControlNotFound)
                         err = blocked_page(page.url) or _short(exc)
                         if blocked_page(page.url):
                             break
-                        if "Timeout" in err and step.get("selector"):
-                            err = (f"Couldn't find '{step['selector']}' (or its other labels and fallback "
+                        wanted = step.get("else_selector") if step.get("branch_taken") == "else" else step.get("selector")
+                        if "Timeout" in err and wanted:
+                            err = (f"Couldn't find '{wanted}' (or its other labels and fallback "
                                    f"selectors) on {page.url} — try Fix with AI")
                         await page.wait_for_timeout(700)
+                state, err = settle_state(err, step, missing)
                 shot = pre_shot
-                if capture and shot is None:
+                if capture and shot is None and state != "skipped":
                     try:
                         shot = await page.screenshot(type="jpeg", quality=85)
                     except Exception:
@@ -770,12 +842,13 @@ async def run_steps(steps: list, on_progress: ProgressFn, capture_only: set | No
                         await on_preview(shot, page.url or "")
                     except Exception:
                         pass
-                await on_progress(i, step, "failed" if err else "done", {
+                await on_progress(i, step, state, {
                     "screenshot": shot if capture else None, "hotspot": box, "error": err,
                     "attempts": attempts, "url": page.url, "captured": capture,
                     "resolved_selector": step.get("resolved_selector"),
-                    "motion": step.pop("_motion", None) if capture else None,
-                    "video": recorder.range_for(v_start, recorder.now_ms(), step.get("_action_at")) if capture and not err else None,
+                    "branch_taken": step.get("branch_taken") or "",
+                    "motion": step.pop("_motion", None) if capture and state == "done" else None,
+                    "video": recorder.range_for(v_start, recorder.now_ms(), step.get("_action_at")) if capture and state == "done" else None,
                 })
                 if err and blocked_page(page.url):
                     raise RuntimeError(err)
@@ -917,8 +990,11 @@ async def score_script(start_url: str, steps: list, login: dict | None = None, s
             for i, step in enumerate(steps):
                 action = step.get("action")
                 selector = step.get("selector")
-                if action in ("click", "hover", "type") and selector:
+                if action in ("click", "hover", "type") and selector and not step.get("condition_selector"):
                     count, matched, via = await _resolve_candidates(page, step)
+                    if count == 0 and step.get("optional"):
+                        results.append(_preflight_row(i, action, "skipped", selector, 0))
+                        continue
                     status = "missing" if count == 0 else "ambiguous" if count > 1 else "found"
                     row = _preflight_row(i, action, status, selector, count,
                                          via=via, resolved=matched if count else "")
@@ -932,7 +1008,7 @@ async def score_script(start_url: str, steps: list, login: dict | None = None, s
                     continue
                 try:
                     await _perform(page, step, False, "fast")
-                    results.append(_preflight_row(i, action, "ok"))
+                    results.append(_preflight_row(i, action, "skipped" if step.get("branch_taken") == "skip" else "ok"))
                 except Exception as exc:
                     wall = blocked_page(page.url)
                     row = _preflight_row(i, action, "failed")

@@ -5,6 +5,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { elementLabel } from "@/lib/elements";
 
 export const VOICES = ["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
 const TONES = ["Make it more concise", "Make it friendlier and warmer", "Make it more technical for developers", "Make it sales-focused with clear benefits"];
@@ -44,10 +45,11 @@ export const newScene = (type) => {
 export const ElementChips = ({ elements, pageUrl, onPickElement, onScanDown }) => elements?.length > 0 ? (
   <div className="rounded-xl border border-slate-800 p-4 space-y-2" data-testid="capture-elements">
     <p className="text-sm font-medium">Click an element to add the next step{pageUrl ? ` on ${pageUrl}` : ""}</p>
+    <p className="text-xs text-slate-500">The same controls fill the condition pick-list under Timing &amp; selectors.</p>
     <div className="flex flex-wrap gap-2">
       {elements.slice(0, 24).map((el, i) => (
         <button key={`${el.testid || el.id || el.text || "el"}-${i}`} onClick={() => onPickElement(el)} className="rounded-md border border-slate-700 px-2 py-1 text-xs hover:border-cyan-500" data-testid={`capture-element-${i}`}>
-          {(el.text || el.aria || el.placeholder || el.tag || "element").slice(0, 42)}
+          {elementLabel(el)}
         </button>
       ))}
       {onScanDown && <button type="button" onClick={onScanDown} className="rounded-md border border-cyan-500/40 px-2 py-1 text-xs text-cyan-200" data-testid="capture-scroll-button">Scan further down</button>}

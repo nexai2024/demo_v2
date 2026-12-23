@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Copy, Film, Layers, MoreHorizontal, Plus, Search, Trash2 } from "lucide-react";
+import { Copy, Film, GitMerge, Layers, MoreHorizontal, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 import { AppHeader } from "@/components/AppHeader";
@@ -8,6 +8,7 @@ import { AuthedImg } from "@/components/AuthedImg";
 import { BackendHealthBanner } from "@/components/BackendHealthBanner";
 import { NewProjectDialog } from "@/components/NewProjectDialog";
 import { TemplateGallery } from "@/components/TemplateGallery";
+import { MergeDemosDialog } from "@/components/MergeDemosDialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -130,6 +131,7 @@ export default function Dashboard() {
             <p className="text-slate-400 mt-3 max-w-xl">Each demo moves through the same path: write the spec, let AI script it, record the live product, then share a player people can follow.</p>
           </div>
           <div className="flex items-center gap-2 self-start">
+            <MergeDemosDialog trigger={<button className="h-10 px-3 rounded-lg border border-slate-700 hover:bg-slate-800 text-sm flex items-center gap-2" data-testid="open-merge-demos"><GitMerge className="h-4 w-4" /> Merge demos</button>} />
             <TemplateGallery trigger={<button className="h-10 px-3 rounded-lg border border-slate-700 hover:bg-slate-800 text-sm flex items-center gap-2" data-testid="open-template-gallery"><Layers className="h-4 w-4" /> Templates</button>} />
             <NewProjectDialog trigger={newBtn} />
           </div>
