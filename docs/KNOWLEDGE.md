@@ -4,6 +4,8 @@ This is the support and developer guide for AppShowcase. The same file is served
 
 Each topic id is stable. Use it in a button, a support reply, or a code comment. The control index maps the on-screen label and the `data-testid` to that id.
 
+Step-by-step walkthroughs for optional steps, if/else steps, the captured-control condition pick-list, and Merge demos are in `docs/WALKTHROUGHS.md`.
+
 ## Start here: clicks and typed text {#capture-clicks}
 
 Use this when you want the app to build a demo from the live product, including text that gets typed into a field.
